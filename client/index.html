@@ -65,13 +65,15 @@
       <div class="settings-bar">
         <label>Графика:
           <select id="quality-select">
-            <option value="LOW">LOW</option>
-            <option value="MEDIUM">MEDIUM</option>
-            <option value="HIGH" selected>HIGH</option>
-            <option value="ULTRA">ULTRA</option>
+            <option value="auto" selected>AUTO</option>
+            <option value="low">LOW</option>
+            <option value="medium">MEDIUM</option>
+            <option value="high">HIGH</option>
+            <option value="ultra">ULTRA</option>
           </select>
         </label>
         <label>Звук: <input id="volume-slider" type="range" min="0" max="1" step="0.05" value="0.75" /></label>
+        <label><input id="dmg-num-toggle" type="checkbox" /> Цифры урона</label>
       </div>
     </div>
   </div>
@@ -80,13 +82,14 @@
     <div id="top-bar">
       <div id="objective-box">Цель: доберитесь до корабля в порту</div>
       <div id="stats-box">
-        <span id="ping-display">0 мс</span> · <span id="fps-display">60 FPS</span>
+        <span id="ping-display">0 мс</span> · <span id="fps-display">60 FPS</span> · <button id="quality-indicator" title="Настройки качества">AUTO · ULTRA</button>
       </div>
     </div>
 
     <div id="banner-alert" class="hidden"></div>
     <div id="kill-feed"></div>
     <div id="damage-layer"></div>
+    <div id="debug-overlay" class="hidden"></div>
     <div id="team-panel"></div>
     <canvas id="minimap" width="150" height="150"></canvas>
     <div id="crosshair">

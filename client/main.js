@@ -26,6 +26,8 @@ import {
 import { ParticleSystem } from './particles.js';
 import { NetClient } from './net.js';
 import { InputManager } from './input.js';
+import { QualityManager } from './quality.js';
+import { GameFeelManager } from './gameFeel.js';
 
 // WHY: Пресеты качества с fallback, чтобы main.js работал сразу до обновления shared/config.js
 const QUALITY_PRESETS = CONFIG.GRAPHICS.PRESETS || {
@@ -167,8 +169,8 @@ class GameClient {
 
     this.damageFlash = 0;
     this.lowHpFactor = 0;
-    this.cameraShake = 0;
-    this.hitStopTimer = 0;
+    this.feel = new GameFeelManager();
+    this.damageNumbersEnabled = localStorage.getItem('m4d_dmg_nums') === '1';
     this.menuOrbitAngle = 0;
 
     this.qualityName = localStorage.getItem('m4d_quality') || 'HIGH';
@@ -292,7 +294,13 @@ class GameClient {
       this.postPass = new ShaderPass(MedievalPostShader);
       this.composer.addPass(this.postPass);
 
-      this.applyQualityPreset(this.qualityName);
+      this.quality = new QualityManager(this.renderer, this.composer, {
+        ssaoPass: this.ssaoPass,
+        bloomPass: this.bloomPass,
+        postPass: this.postPass,
+        moonLight: this.moonLight,
+        particles: this.particles
+      });
       this._buildMenuPreviewBackdrop();
 
       window.addEventListener('resize', () => {
@@ -408,8 +416,25 @@ class GameClient {
 
     const qSel = document.getElementById('quality-select');
     if (qSel) {
-      qSel.value = this.qualityName;
-      qSel.onchange = () => this.applyQualityPreset(qSel.value);
+      qSel.value = this.quality?.mode || 'auto';
+      qSel.onchange = () => this.quality?.setMode(qSel.value);
+    }
+    const qInd = document.getElementById('quality-indicator');
+    if (qInd) {
+      qInd.onclick = () => {
+        const modes = ['auto', 'ultra', 'high', 'medium', 'low'];
+        const next = modes[(modes.indexOf(this.quality.mode) + 1) % modes.length];
+        this.quality.setMode(next);
+        if (qSel) qSel.value = next;
+      };
+    }
+    const dmgToggle = document.getElementById('dmg-num-toggle');
+    if (dmgToggle) {
+      dmgToggle.checked = this.damageNumbersEnabled;
+      dmgToggle.onchange = () => {
+        this.damageNumbersEnabled = dmgToggle.checked;
+        localStorage.setItem('m4d_dmg_nums', this.damageNumbersEnabled ? '1' : '0');
+      };
     }
     const vSlider = document.getElementById('volume-slider');
     if (vSlider) {
@@ -571,8 +596,7 @@ class GameClient {
     if (!w.bowDraw) {
       if (ev === 'start') {
         this._onLocalAction('ranged');
-        this.fpRig.userData.recoil = 0.85;
-        this.cameraShake = Math.max(this.cameraShake, 0.25);
+        this.feel.trigger('ranged_shot', { weapon: 'bow' });
       }
       return;
     }
@@ -594,8 +618,7 @@ class GameClient {
       this.bowDrawTime = 0;
       this.bowCharge = 0;
       this.bowOverhold = 0;
-      this.fpRig.userData.recoil = 0.65 * charge;
-      this.cameraShake = Math.max(this.cameraShake, 0.16 * charge);
+      this.feel.trigger('ranged_shot', { scale: charge, weapon: 'bow' });
 
       const dir = new THREE.Vector3();
       this.camera.getWorldDirection(dir);
@@ -646,13 +669,14 @@ class GameClient {
       cross.style.setProperty('--ret-color', 'rgba(255, 232, 190, 0.85)');
     }
 
-    const targetFov = this.bowDrawing ? 56 : 74;
-    if (Math.abs(this.camera.fov - targetFov) > 0.1) {
-      this.camera.fov += (targetFov - this.camera.fov) * (1 - Math.exp(-10 * dt));
+    const baseFov = this.bowDrawing ? 56 : 74;
+    const targetFov = baseFov + this.feel.fovOffset;
+    if (Math.abs(this.camera.fov - targetFov) > 0.05) {
+      this.camera.fov += (targetFov - this.camera.fov) * (1 - Math.exp(-14 * dt));
       this.camera.updateProjectionMatrix();
     }
 
-    const targetDof = this.bowDrawing && this.dofEnabled ? this.bowCharge : 0;
+    const targetDof = this.bowDrawing && this.quality?.dofEnabled ? this.bowCharge : 0;
     this.postPass.uniforms.uDof.value += (targetDof - this.postPass.uniforms.uDof.value) * Math.min(1, dt * 8);
   }
 
@@ -753,32 +777,35 @@ class GameClient {
 
   _onServerEvent(ev) {
     if (ev.kind === 'hit') {
+      const mat = ev.material || (ev.dmg < 20 ? 'metal' : 'flesh');
+      const weight = ev.weight ?? (this.myMeleeWeapon === 'axe' || this.myMeleeWeapon === 'mace' ? 0.85 : 0.45);
       this.particles.emit(ev.x, ev.y, ev.z, 12, 0x9e0b0b, 4.8, 14, 0.55, { size: 15 });
-      this.audio.play3D('hit', ev.x, ev.y, ev.z, { armored: ev.dmg < 20 });
-      if (ev.dmg < 20) this.particles.emit(ev.x, ev.y, ev.z, 8, 0xffcc66, 6.5, 16, 0.45, { size: 9, bounce: 0.55 });
-      this._spawnDamageNumber(ev.x, ev.y + 0.5, ev.z, ev.dmg, ev.headshot, ev.isPlayer && ev.targetId === this.net.selfId);
-      if (ev.isPlayer && ev.targetId === this.net.selfId) this.audio.duck(0.6, 0.7);
+      this.audio.playMeleeHit({ material: mat, weight, x: ev.x, y: ev.y, z: ev.z });
+      if (mat === 'metal') this.particles.emit(ev.x, ev.y, ev.z, 9, 0xffcc66, 6.5, 16, 0.45, { size: 9, bounce: 0.55 });
+      if (this.damageNumbersEnabled) {
+        this._spawnDamageNumber(ev.x, ev.y + 0.5, ev.z, ev.dmg, ev.headshot || ev.dmg >= 65, ev.isPlayer && ev.targetId === this.net.selfId);
+      }
       this.bloodPool.spawn(ev.x, ev.z);
       const targetMesh = ev.isPlayer ? this.playerMeshes.get(ev.targetId) : this.zombieMeshes.get(ev.targetId);
-      triggerFlinch(targetMesh);
+      triggerFlinch(targetMesh, weight);
 
+      const distToMe = Math.hypot(ev.x - this.net.localPos.x, ev.z - this.net.localPos.z);
       if (ev.isPlayer && ev.targetId === this.net.selfId) {
         this.damageFlash = 1.0;
-        this.cameraShake = Math.max(this.cameraShake, 0.45);
-        navigator.vibrate?.(60);
-      } else if (!ev.isPlayer && Math.hypot(ev.x - this.net.localPos.x, ev.z - this.net.localPos.z) < 4.2) {
-        // WHY: Короткий hit-stop (45 мс) и микро-тряска при попадании в ближнем бою создают тактильный вес удара
-        this.hitStopTimer = 0.045;
-        this.cameraShake = Math.max(this.cameraShake, ev.headshot ? 0.3 : 0.16);
-        this.fpRig.userData.recoil = 0.5;
-        navigator.vibrate?.(25);
+        this.audio.duck(0.6, 0.7);
+        this.feel.trigger('player_hit', { dirX: (Math.random() - 0.5) * 2, dirY: -0.6 });
+      } else if (!ev.isPlayer && distToMe < 4.5) {
+        const isHeavy = this.myMeleeWeapon === 'axe' || this.myMeleeWeapon === 'mace';
+        this.feel.trigger(isHeavy ? 'melee_heavy' : 'melee_light', { weapon: this.myMeleeWeapon });
+      } else if (!ev.isPlayer && distToMe >= 4.5 && distToMe < 45) {
+        this.feel.trigger('ranged_hit');
       }
     } else if (ev.kind === 'shot') {
       this.audio.play3D(ev.weapon === 'crossbow' ? 'crossbow' : 'bow', ev.x, ev.y, ev.z);
     } else if (ev.kind === 'break') {
       this.audio.play3D('break', ev.x, ev.y, ev.z);
       this.particles.emit(ev.x, ev.y, ev.z, 20, 0x7a5432, 6.2, 16, 0.85);
-      this.cameraShake = Math.max(this.cameraShake, 0.2);
+      this.feel.trigger('door_hit');
     } else if (ev.kind === 'sound') {
       this.audio.play3D(ev.sound, ev.x, ev.y, ev.z);
       if (ev.sound === 'zombie_attack') {
@@ -788,7 +815,7 @@ class GameClient {
       }
     } else if (ev.kind === 'horde') {
       this._showBanner(ev.title);
-      this.cameraShake = Math.max(this.cameraShake, 0.35);
+      this.feel.trigger('melee_heavy');
       this.audio.play3D('horn', this.net.localPos.x, 2, this.net.localPos.z);
     } else if (ev.kind === 'checkpoint') {
       this._showBanner('ЧЕКПОИНТ! Безопасная комната');
@@ -814,8 +841,9 @@ class GameClient {
     el.textContent = isCrit ? `${dmg}!` : `${dmg}`;
     el.style.left = `${(p.x * 0.5 + 0.5) * 100}%`;
     el.style.top = `${(-p.y * 0.5 + 0.5) * 100}%`;
+    while (layer.childElementCount >= 20) layer.firstElementChild.remove();
     layer.appendChild(el);
-    setTimeout(() => el.remove(), 860);
+    setTimeout(() => el.remove(), 620);
   }
 
   _pushKillFeed(text) {
@@ -940,6 +968,7 @@ class GameClient {
         const d = Math.hypot(dx, dz) || 1;
         const zName = CONFIG.ZOMBIES[m.userData.rig?.type]?.name || 'Нежить';
         this._pushKillFeed(`Отряд ⚔ ${zName}`);
+        if (d < 3.0) this.feel.trigger('zombie_death_near');
         this.corpses.spawnFromMesh(m, (dx / d) * 4.5, (dz / d) * 4.5);
         this.zombieMeshes.delete(id);
       }
@@ -1021,9 +1050,9 @@ class GameClient {
       (this.input.keys.has('KeyW') ? 1 : 0) - (this.input.keys.has('KeyS') ? 1 : 0)
     ) > 0.1;
 
-    this.cameraShake = Math.max(0, this.cameraShake - dt * 2.8);
-    const shakeX = (Math.random() - 0.5) * this.cameraShake * 0.14;
-    const shakeY = (Math.random() - 0.5) * this.cameraShake * 0.14;
+    const shakeX = this.feel.shakeOffset.x;
+    const shakeY = this.feel.shakeOffset.y;
+    const shakeZ = this.feel.shakeOffset.z;
 
     const target = new THREE.Vector3(this.net.localPos.x, this.net.localPos.y + 0.68, this.net.localPos.z);
 
@@ -1031,7 +1060,7 @@ class GameClient {
       this.headBobT += dt * (moving ? 10.0 : 1.5);
       const bobY = moving && this.myState === 'alive' ? Math.sin(this.headBobT) * 0.055 : 0;
       const eyeOffset = this.myState === 'downed' ? -0.35 : 0.68;
-      this.camera.position.set(this.net.localPos.x + shakeX, this.net.localPos.y + eyeOffset + bobY + shakeY, this.net.localPos.z);
+      this.camera.position.set(this.net.localPos.x + shakeX, this.net.localPos.y + eyeOffset + bobY + shakeY, this.net.localPos.z + shakeZ);
       this.camera.rotation.set(this.input.pitch + shakeY * 0.25, this.input.yaw + shakeX * 0.25, 0, 'YXZ');
 
       this.fpRig.visible = this.myState !== 'dead';
@@ -1041,6 +1070,8 @@ class GameClient {
         bowDrawing: this.bowDrawing,
         bowCharge: this.bowCharge,
         overhold: this.bowOverhold,
+        recoilZ: this.feel.recoilZ,
+        recoilRotX: this.feel.recoilRotX,
         ammo: this.myAmmo,
         blocking: this.myBlocking,
         hasShield: this.myHasShield,
@@ -1064,6 +1095,7 @@ class GameClient {
       this.camera.position.lerp(desiredPos, Math.min(1, dt * 16));
       this.camera.position.x += shakeX;
       this.camera.position.y += shakeY;
+      this.camera.position.z += shakeZ;
       this.camera.lookAt(thirdTarget);
     }
 
@@ -1113,42 +1145,25 @@ class GameClient {
     this.audio.updateListener(this.camera.position, fwd);
   }
 
-  _checkAdaptiveQuality(now) {
+  _updateFpsCounter(now) {
     this.fpsFrames++;
     if (now - this.fpsTime < 1000) return;
     this.currentFps = this.fpsFrames;
     this.fpsFrames = 0;
     this.fpsTime = now;
     document.getElementById('fps-display').textContent = `${this.currentFps} FPS`;
-
-    // WHY: Плавный пошаговый даунгрейд (ULTRA -> HIGH -> MEDIUM -> LOW) только при стабильной просадке < 50 FPS 3 сек подряд
-    if (this.playing && this.currentFps < 50) {
-      this.lowFpsStreak++;
-      if (this.lowFpsStreak >= 3) {
-        this.lowFpsStreak = 0;
-        const idx = PRESET_ORDER.indexOf(this.qualityName);
-        if (idx >= 0 && idx < PRESET_ORDER.length - 1) {
-          this.applyQualityPreset(PRESET_ORDER[idx + 1]);
-          this._showBanner(`Качество снижено до ${this.qualityName} для стабильных 60 FPS`);
-        }
-      }
-    } else {
-      this.lowFpsStreak = 0;
-    }
   }
 
   _loop(now) {
     requestAnimationFrame((t) => this._loop(t));
     const rawDt = Math.min(0.05, (now - this.lastFrame) / 1000);
     this.lastFrame = now;
-    this._checkAdaptiveQuality(now);
+    this._updateFpsCounter(now);
 
-    // Hit-stop замедляет только визуальную симуляцию, не ломая отправку сетевых пакетов
-    let visDt = rawDt;
-    if (this.hitStopTimer > 0) {
-      this.hitStopTimer -= rawDt;
-      visDt = rawDt * 0.15;
-    }
+    // WHY: QualityManager и GameFeelManager работают по реальному rawDt (O(1)), а timeScale замедляет только визуал
+    this.quality?.tick(this.currentFps, rawDt, this.playing);
+    this.feel.update(rawDt, this.cameraMode);
+    const visDt = rawDt * this.feel.timeScale;
 
     const elapsed = now * 0.001;
     this.skybox.material.uniforms.uTime.value = elapsed;

@@ -186,6 +186,41 @@ export const CONFIG = {
       MEDIUM: { dpr: 1.25, shadows: true,  shadowSize: 1024, ssao: false, bloom: true,  dof: false, grain: 0.02,  godRays: 0.12 },
       HIGH:   { dpr: 1.5,  shadows: true,  shadowSize: 1024, ssao: true,  bloom: true,  dof: true,  grain: 0.03,  godRays: 0.2 },
       ULTRA:  { dpr: 2.0,  shadows: true,  shadowSize: 2048, ssao: true,  bloom: true,  dof: true,  grain: 0.035, godRays: 0.28 }
-    }
+    },
+    QUALITY_MODE_DEFAULT: 'auto',
+    HYSTERESIS: { downFps: 48, downSec: 2.0, upFps: 58, upSec: 5.0, dprLerpSec: 0.4 },
+    QUALITY_LADDER: [
+      { id: 'godRays',   label: 'ULTRA',  dpr: 2.0,  particleMult: 1.0 },
+      { id: 'ssao',      label: 'ULTRA',  dpr: 2.0,  particleMult: 1.0 },
+      { id: 'dof',       label: 'HIGH',   dpr: 1.75, particleMult: 1.0 },
+      { id: 'bloom',     label: 'HIGH',   dpr: 1.5,  particleMult: 1.0 },
+      { id: 'shadows',   label: 'MEDIUM', dpr: 1.5,  particleMult: 0.75 },
+      { id: 'dpr',       label: 'MEDIUM', dpr: 1.25, particleMult: 0.5 },
+      { id: 'particles', label: 'LOW',    dpr: 1.0,  particleMult: 0.25 },
+      { id: 'post',      label: 'LOW',    dpr: 1.0,  particleMult: 0.25 }
+    ]
+  },
+  FEEL: {
+    hitStop: { light: 60, heavy: 90, dagger: 40, ranged: 40, door: 30, parry: 50, lightScale: 0.12, rangedScale: 0.55, parryScale: 0.05, recoverMs: 120, repeatWindowMs: 200, repeatFactor: 0.6 },
+    shake: {
+      melee_light:       { intensity: 0.015, freq: 22, decay: 0.15 },
+      melee_heavy:       { intensity: 0.04,  freq: 14, decay: 0.35 },
+      ranged_shot:       { intensity: 0.008, freq: 30, decay: 0.08 },
+      player_hit:        { intensity: 0.05,  freq: 10, decay: 0.5 },
+      zombie_death_near: { intensity: 0.02,  freq: 16, decay: 0.2 },
+      maxAmplitude: 0.06,
+      thirdPersonMult: 0.5
+    },
+    recoil: {
+      sword: { z: 0.11, rotX: 0.26, k: 180, c: 18 },
+      axe:   { z: 0.16, rotX: 0.38, k: 150, c: 16 },
+      mace:  { z: 0.15, rotX: 0.35, k: 155, c: 16 },
+      spear: { z: 0.12, rotX: 0.20, k: 200, c: 20 },
+      bow:   { z: 0.14, rotX: 0.18, k: 170, c: 18 }
+    },
+    fovPunch: { melee_light: 0.7, melee_heavy: 1.2, ranged_shot: -0.8, player_hit: 2.0, recoverMs: 100 }
+  },
+  AUDIO: {
+    MELEE_HIT: { thudFreq: [80, 120], squelchFreq: [400, 1200], ringByMaterial: { metal: 2400, wood: 800, flesh: 0 } }
   }
 };

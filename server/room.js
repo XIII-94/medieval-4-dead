@@ -428,7 +428,9 @@ export class GameRoom {
 
   _damageZombie(z, dmg, attackerId, knockback = null, headshot = false) {
     z.hp -= dmg;
-    this.broadcastEvent({ kind: 'hit', targetId: z.id, x: z.x, y: z.y + 0.6, z: z.z, dmg, headshot });
+    const mat = (z.type === 'knight' || z.type === 'executioner') ? 'metal' : 'flesh';
+    const weight = z.type === 'executioner' ? 0.95 : z.type === 'knight' ? 0.7 : 0.45;
+    this.broadcastEvent({ kind: 'hit', targetId: z.id, x: z.x, y: z.y + 0.6, z: z.z, dmg, headshot, material: mat, weight });
 
     if (z.grabbingPlayerId && dmg >= 15) {
       const gp = this.players.get(z.grabbingPlayerId);

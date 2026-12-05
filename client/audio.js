@@ -290,4 +290,63 @@ export class AudioSystem {
       osc.connect(gain); osc.start(now); osc.stop(now + 0.14);
     }
   }
+
+  // WHY: 3-слойный синтез удара (Thud + Squelch + Material Ring) даёт «мясной» и металлический отклик без сэмплов
+  playMeleeHit({ material = 'flesh', weight = 0.5, x = 0, y = 1, z = 0 } = {}) {
+    if (!this.ctx || this.ctx.state !== 'running') return;
+    const now = this.ctx.currentTime;
+    const panner = this.ctx.createPanner();
+    panner.panningModel = 'HRTF';
+    panner.refDistance = 4;
+    panner.maxDistance = 50;
+    panner.setPosition(x, y, z);
+    panner.connect(this.sfxBus);
+
+    // Слой 1: Thud (низкий sine/triangle 80-120 Гц, 60 мс, exp-decay)
+    const thud = this.ctx.createOscillator();
+    const thudG = this.ctx.createGain();
+    thud.type = weight > 0.65 ? 'triangle' : 'sine';
+    const f0 = 80 + (1 - weight) * 40;
+    thud.frequency.setValueAtTime(f0, now);
+    thud.frequency.exponentialRampToValueAtTime(38, now + 0.065);
+    thudG.gain.setValueAtTime(0.32 + weight * 0.24, now);
+    thudG.gain.exponentialRampToValueAtTime(0.001, now + 0.075);
+    thud.connect(thudG); thudG.connect(panner);
+    thud.start(now); thud.stop(now + 0.08);
+
+    // Слой 2: Impact / squelch (bandpass noise 400-1200 Гц, 40 мс)
+    const noise = this.ctx.createBufferSource();
+    noise.buffer = this.noiseBuffer;
+    const bp = this.ctx.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.frequency.value = 400 + Math.random() * 800;
+    bp.Q.value = 2.0;
+    const nG = this.ctx.createGain();
+    nG.gain.setValueAtTime(0.38, now);
+    nG.gain.exponentialRampToValueAtTime(0.001, now + 0.045);
+    noise.connect(bp); bp.connect(nG); nG.connect(panner);
+    noise.start(now); noise.stop(now + 0.05);
+
+    // Слой 3: Ring по материалу (metal 2400 Гц, wood 800 Гц, flesh — без звона)
+    const ringFreq = material === 'metal' ? 2400 : material === 'wood' ? 800 : 0;
+    if (ringFreq > 0) {
+      const ring = this.ctx.createOscillator();
+      const rG = this.ctx.createGain();
+      ring.type = 'sine';
+      ring.frequency.setValueAtTime(ringFreq * (0.95 + Math.random() * 0.1), now);
+      const len = 0.09 + weight * 0.16;
+      rG.gain.setValueAtTime(material === 'metal' ? 0.22 : 0.16, now);
+      rG.gain.exponentialRampToValueAtTime(0.001, now + len);
+      ring.connect(rG); rG.connect(panner);
+      ring.start(now); ring.stop(now + len + 0.02);
+    }
+  }
+
+  playArrowHit({ material = 'flesh', x = 0, y = 1, z = 0 } = {}) {
+    this.playMeleeHit({ material, weight: 0.35, x, y, z });
+  }
+
+  playParry({ x = 0, y = 1, z = 0 } = {}) {
+    this.playMeleeHit({ material: 'metal', weight: 0.9, x, y, z });
+  }
 }

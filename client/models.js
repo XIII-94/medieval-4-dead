@@ -305,10 +305,12 @@ export function triggerMeleeSwing(mesh) {
   rig.swingPhase = 0.001;
 }
 
-export function triggerFlinch(mesh) {
+export function triggerFlinch(mesh, amount = 1.0) {
   const rig = mesh?.userData?.rig;
   if (!rig) return;
-  rig.hurtT = 1.0;
+  // WHY: Палач (мини-босс) почти не отшатывается от лёгких ударов — ощущается «тяжеловесным»
+  const resist = rig.type === 'executioner' ? 0.22 : rig.type === 'knight' ? 0.55 : 1.0;
+  rig.hurtT = Math.min(1.0, amount * resist);
   rig.flinchSign = Math.random() > 0.5 ? 1 : -1;
 }
 
@@ -705,7 +707,7 @@ export function updateFirstPersonRig(fpRig, opts, dt) {
     u.bowGroup.position.set(
       -0.22 + draw * 0.1 + swayX * 0.5 + tx,
       -0.18 + draw * 0.06 - swayY * 0.5 + ty,
-      -0.62 - draw * 0.05 + u.recoil * 0.12
+      -0.62 - draw * 0.05 + (opts.recoilZ || u.recoil * 0.12)
     );
     u.bowGroup.rotation.z = -0.15 - draw * 0.12;
     u.nockedArrow.position.z = 0.08 + draw * 0.34;
@@ -715,9 +717,9 @@ export function updateFirstPersonRig(fpRig, opts, dt) {
     u.rightHand.position.set(
       0.42 - sw.pitch * 0.18 + swayX,
       -0.36 + sw.pitch * 0.06 - swayY,
-      -0.58 - sw.pitch * 0.12 + u.recoil * 0.08
+      -0.58 - sw.pitch * 0.12 + (opts.recoilZ || 0)
     );
-    u.rightHand.rotation.set(-sw.pitch * 0.72, -sw.yaw * 0.65, -sw.yaw * 0.45);
+    u.rightHand.rotation.set(-sw.pitch * 0.72 + (opts.recoilRotX || 0), -sw.yaw * 0.65, -sw.yaw * 0.45);
 
     u.leftHand.position.set(
       -0.46 + u.blockW * 0.26 + swayX * 0.4,

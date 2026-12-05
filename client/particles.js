@@ -19,6 +19,7 @@ export class ParticleSystem {
   constructor(scene, max = CONFIG.GRAPHICS.PARTICLE_POOL) {
     this.max = max;
     this.cursor = 0;
+    this.emitMultiplier = 1.0;
     this.particles = [];
     this.color = new THREE.Color();
 
@@ -77,7 +78,10 @@ export class ParticleSystem {
     scene.add(this.points);
   }
 
+  setEmitMultiplier(m) { this.emitMultiplier = Math.max(0.15, Math.min(1.0, m)); }
+
   emit(x, y, z, count, hexColor, speed = 4, gravity = 12, life = 0.55, opts = {}) {
+    count = Math.max(1, Math.round(count * this.emitMultiplier));
     this.color.setHex(hexColor);
     const size = opts.size || 16;
     const drag = opts.drag ?? 0.97;
