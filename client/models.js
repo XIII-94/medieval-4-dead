@@ -603,7 +603,7 @@ export function createProjectileMesh(kind, mats) {
     shaft.rotation.x = Math.PI / 2;
     const tip = new THREE.Mesh(
       new THREE.ConeGeometry(0.042, 0.16, 4),
-      kind === 'fire_arrow' ? mats.fire : SHARED_MATS.steel
+      kind === 'fire_arrow' ? mats.fire : kind === 'bone_arrow' ? new THREE.MeshBasicMaterial({ color: 0xaaff66 }) : SHARED_MATS.steel
     );
     tip.rotation.x = Math.PI / 2;
     tip.position.z = 0.5;
@@ -625,13 +625,14 @@ export function createFirstPersonRig() {
   const rig = new THREE.Group();
 
   const rightHand = new THREE.Group();
-  rightHand.position.set(0.42, -0.36, -0.58);
+  rightHand.position.set(0.44, -0.46, -0.52);
   const sleeveR = new THREE.Mesh(new THREE.CylinderGeometry(0.065, 0.075, 0.44, 6), SHARED_MATS.darkSteel);
   sleeveR.rotation.x = Math.PI / 2;
   sleeveR.position.set(0, -0.05, 0.18);
   const weaponHolder = new THREE.Group();
   weaponHolder.position.set(0, 0.02, -0.08);
-  weaponHolder.rotation.set(-0.35, 0.15, 0.12);
+  weaponHolder.scale.setScalar(0.72);
+  weaponHolder.rotation.set(-0.48, 0.18, 0.18);
   weaponHolder.add(createWeaponModel('sword'));
   rightHand.add(sleeveR, weaponHolder);
 
@@ -715,9 +716,9 @@ export function updateFirstPersonRig(fpRig, opts, dt) {
   } else {
     const sw = evalSwingCurve(u.swingPhase);
     u.rightHand.position.set(
-      0.42 - sw.pitch * 0.18 + swayX,
-      -0.36 + sw.pitch * 0.06 - swayY,
-      -0.58 - sw.pitch * 0.12 + (opts.recoilZ || 0)
+      0.44 - sw.pitch * 0.16 + swayX,
+      -0.46 + sw.pitch * 0.06 - swayY,
+      -0.52 - sw.pitch * 0.1 + (opts.recoilZ || 0)
     );
     u.rightHand.rotation.set(-sw.pitch * 0.72 + (opts.recoilRotX || 0), -sw.yaw * 0.65, -sw.yaw * 0.45);
 

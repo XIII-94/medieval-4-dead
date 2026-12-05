@@ -461,6 +461,8 @@ export class GameRoom {
       p.stamina = Math.max(0, p.stamina - 12);
       this.broadcastEvent({ kind: 'sound', sound: 'block', x: p.x, y: p.y, z: p.z });
     }
+    // В соло-режиме (1 игрок) снижаем входящий урон на 30% для честного баланса
+    if (this.players.size === 1) finalDmg = Math.max(1, Math.round(finalDmg * 0.7));
     p.hp -= finalDmg;
     this.director.onTeamDamaged(finalDmg);
     this.broadcastEvent({ kind: 'hit', targetId: p.id, x: p.x, y: p.y + 0.6, z: p.z, dmg: finalDmg, isPlayer: true });
@@ -472,10 +474,19 @@ export class GameRoom {
 
     if (p.hp <= 0) {
       if (p.state === 'alive') {
+        if (this.players.size === 1 && p.cons.medkit > 0) {
+          p.cons.medkit -= 1;
+          p.hp = Math.round(p.maxHp * 0.55);
+          this.broadcastEvent({ kind: 'sound', sound: 'heal', x: p.x, y: p.y, z: p.z });
+          this.io.to(this.code).emit(MSG.CHAT_BROADCAST, { sender: 'СИСТЕМА', text: `${p.name}: Второе дыхание! Использована аптечка.` });
+          return;
+        }
         p.state = 'downed';
         p.hp = CONFIG.SURVIVAL.DOWNED_HP;
         p.reviveProg = 0;
-        this.io.to(this.code).emit(MSG.CHAT_BROADCAST, { sender: 'СИСТЕМА', text: `${p.name} ранен (downed)! Поднимите союзника (E)!` });
+        if (this.players.size > 1) {
+          this.io.to(this.code).emit(MSG.CHAT_BROADCAST, { sender: 'СИСТЕМА', text: `${p.name} ранен! Поднимите союзника (E)!` });
+        }
       } else if (p.state === 'downed') {
         p.state = 'dead';
         p.hp = 0;
@@ -743,14 +754,17 @@ export class GameRoom {
 
     if (z.type === 'archer') {
       if (dist <= cfg.attackRange && z.attackCd <= 0) {
-        z.attackCd = cfg.attackCooldown;
-        const id = `proj_${this.nextEntityId++}`;
-        this.projectiles.set(id, {
-          id, kind: 'bone_arrow', ownerId: z.id, fromZombie: true,
-          x: z.x, y: z.y + 0.7, z: z.z, vx: nx * 24, vy: 2.2, vz: nz * 24,
-          gravity: 9.8, damage: cfg.damage, ttl: 3.5
-        });
-        this.broadcastEvent({ kind: 'sound', sound: 'bow', x: z.x, y: z.y, z: z.z });
+        const los = this.physics.raycastStatic({ x: z.x, y: z.y + 0.9, z: z.z }, { x: nx, y: 0, z: nz }, dist - 0.6);
+        if (!los || los.meta.type === 'player') {
+          z.attackCd = cfg.attackCooldown;
+          const id = `proj_${this.nextEntityId++}`;
+          this.projectiles.set(id, {
+            id, kind: 'bone_arrow', ownerId: z.id, fromZombie: true,
+            x: z.x, y: z.y + 0.8, z: z.z, vx: nx * 22, vy: 2.0, vz: nz * 22,
+            gravity: 9.8, damage: cfg.damage, ttl: 3.5
+          });
+          this.broadcastEvent({ kind: 'sound', sound: 'bow', x: z.x, y: z.y, z: z.z });
+        }
       }
       const moveSign = dist > cfg.preferredDist ? 1 : dist < 9 ? -0.6 : 0;
       rb.setLinvel({ x: nx * cfg.speed * moveSign, y: rb.linvel().y, z: nz * cfg.speed * moveSign }, true);
@@ -807,6 +821,22 @@ export class GameRoom {
       const nz = pr.z + pr.vz * dt;
 
       let hit = ny <= 0.15;
+
+      // Проверка столкновения снаряда со стенами/домами/закрытыми дверями
+      if (!hit) {
+        const segDx = nx - pr.x, segDy = ny - pr.y, segDz = nz - pr.z;
+        const segLen = Math.hypot(segDx, segDy, segDz);
+        if (segLen > 0.01) {
+          const wallHit = this.physics.raycastStatic(
+            { x: pr.x, y: pr.y, z: pr.z },
+            { x: segDx / segLen, y: segDy / segLen, z: segDz / segLen },
+            segLen
+          );
+          if (wallHit && (wallHit.meta.type === 'wall' || wallHit.meta.type === 'door')) {
+            hit = true;
+          }
+        }
+      }
 
       if (!hit) {
         if (pr.fromZombie) {

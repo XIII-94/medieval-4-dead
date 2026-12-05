@@ -97,17 +97,17 @@ input[type="text"] {
   position: absolute; bottom: 14px; left: 50%; transform: translateX(-50%);
   display: flex; flex-direction: column; align-items: center; gap: 8px;
 }
-.bars { width: 320px; display: flex; flex-direction: column; gap: 4px; }
-.bar { position: relative; height: 16px; background: #1d1e22; border: 1px solid #4a3d31; border-radius: 3px; overflow: hidden; }
+.bars { width: 420px; display: flex; flex-direction: column; gap: 6px; }
+.bar { position: relative; height: 22px; background: #1d1e22; border: 1px solid #4a3d31; border-radius: 3px; overflow: hidden; }
 .bar.hp > #hp-fill { height: 100%; background: linear-gradient(90deg, #8b1e1e, #d44235); width: 100%; }
 .bar.stam { height: 8px; }
 .bar.stam > #stam-fill { height: 100%; background: #d49e35; width: 100%; }
-#hp-text { position: absolute; inset: 0; text-align: center; font-size: 11px; line-height: 15px; font-weight: bold; }
+#hp-text { position: absolute; inset: 0; text-align: center; font-size: 13px; line-height: 21px; font-weight: bold; }
 
 #slots { display: flex; gap: 6px; }
 .slot {
   background: rgba(16, 17, 21, 0.84); border: 1px solid #4d3f32; padding: 6px 9px;
-  border-radius: 4px; font-size: 11px; text-align: center; min-width: 78px;
+  border-radius: 4px; font-size: 13px; text-align: center; min-width: 96px;
 }
 .slot b { display: block; color: #e39b4b; font-size: 10px; }
 

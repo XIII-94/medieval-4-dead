@@ -102,7 +102,7 @@ const MedievalPostShader = {
       // Виньетка + пульсация сердцебиения при уроне / низком HP
       float pulse = (sin(uTime * 6.5) * 0.5 + 0.5) * uLowHp;
       float vig = smoothstep(0.95, 0.24, dist);
-      col *= mix(0.68, 1.0, vig);
+      col *= mix(0.84, 1.0, vig);
       float bloodEdge = smoothstep(0.28, 0.82, dist) * clamp(uDamage * 0.65 + pulse * 0.42, 0.0, 0.85);
       col = mix(col, vec3(0.55, 0.03, 0.03), bloodEdge);
 
@@ -226,10 +226,10 @@ class GameClient {
       this.renderer.setSize(window.innerWidth, window.innerHeight);
       this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
       this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-      this.renderer.toneMappingExposure = 1.08;
+      this.renderer.toneMappingExposure = 1.38;
 
       this.scene = new THREE.Scene();
-      this.scene.fog = new THREE.FogExp2(0x0c1118, 0.02);
+      this.scene.fog = new THREE.FogExp2(0x16202e, 0.0135);
 
       this.skybox = createNightSkybox();
       this.scene.add(this.skybox);
@@ -250,10 +250,10 @@ class GameClient {
       this._initTrajectoryLine();
 
       // Освещение: полусферический + основной лунный свет + холодный rim light сзади для силуэта
-      const hemi = new THREE.HemisphereLight(0x526d94, 0x1a1410, 0.42);
+      const hemi = new THREE.HemisphereLight(0x88aad4, 0x3b3026, 1.18);
       this.scene.add(hemi);
 
-      this.moonLight = new THREE.DirectionalLight(0x8cb0de, 1.05);
+      this.moonLight = new THREE.DirectionalLight(0xa8c8f0, 1.75);
       this.moonLight.castShadow = true;
       // WHY: shadow.bias + normalBias устраняют shadow acne на low-poly гранях без отрыва теней (peter-panning)
       this.moonLight.shadow.bias = -0.0004;
@@ -267,7 +267,10 @@ class GameClient {
       this.moonLight.shadow.camera.bottom = -d;
       this.scene.add(this.moonLight, this.moonLight.target);
 
-      this.rimLight = new THREE.DirectionalLight(0x4a77a8, 0.48);
+      this.rimLight = new THREE.DirectionalLight(0x6d99cc, 0.72);
+      // Личный фонарь/факел на поясе игрока, чтобы вблизи всегда читались враги, двери и оружие
+      this.playerLantern = new THREE.PointLight(0xffb266, 9.5, 18, 1.35);
+      this.camera.add(this.playerLantern);
       this.rimLight.position.set(-20, 18, 25);
       this.scene.add(this.rimLight, this.rimLight.target);
 
@@ -1006,6 +1009,9 @@ class GameClient {
       m.position.set(pr.x, pr.y, pr.z);
       if (pr.vx !== undefined && (Math.abs(pr.vx) + Math.abs(pr.vy) + Math.abs(pr.vz) > 0.2)) {
         m.lookAt(pr.x + pr.vx, pr.y + pr.vy, pr.z + pr.vz);
+      }
+      if (pr.kind === 'bone_arrow' || pr.kind === 'fire_arrow') {
+        this.particles.emit(pr.x, pr.y, pr.z, 1, pr.kind === 'fire_arrow' ? 0xff7722 : 0xaaff66, 0.4, 0, 0.22, { size: 10 });
       }
     }
     for (const [id, m] of this.projMeshes.entries()) {
