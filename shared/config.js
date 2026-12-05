@@ -221,6 +221,27 @@ export const CONFIG = {
     fovPunch: { melee_light: 0.7, melee_heavy: 1.2, ranged_shot: -0.8, player_hit: 2.0, recoverMs: 100 }
   },
   AUDIO: {
+    MASTER_GAIN: 0.85,
+    COMPRESSOR: { threshold: -18, ratio: 3, attack: 0.003, release: 0.25 },
+    REVERB_ZONES: {
+      village: { dur: 1.4, decay: 2.8, tone: 1.0 },
+      forest:  { dur: 1.8, decay: 2.4, tone: 0.7 },
+      castle:  { dur: 2.6, decay: 3.2, tone: 1.2 },
+      port:    { dur: 2.2, decay: 2.6, tone: 1.1 }
+    },
+    AMBIENCE: { windGain: 0.03, wolvesInterval: [25, 60], creakInterval: [15, 40] },
+    MUSIC: { droneBase: 55, droneFifth: 82.5, drumInterval: 0.8 },
+    FOOTSTEP_SURFACES: {
+      dirt:  { freq: 400, len: 80 },
+      grass: { freq: 600, len: 100 },
+      wood:  { freq: 250, res: 900, len: 60 },
+      stone: { freq: 1200, len: 50 }
+    },
     MELEE_HIT: { thudFreq: [80, 120], squelchFreq: [400, 1200], ringByMaterial: { metal: 2400, wood: 800, flesh: 0 } }
+  },
+  PARTICLES: {
+    POOL_SIZES: { spark: 300, blood: 400, smoke: 200, dust: 300, leaf: 150, ash: 150, fireWisp: 200 },
+    AMBIENT_COUNT: 200,
+    EMIT_MULTIPLIERS: { low: 0.25, medium: 0.5, high: 1.0 }
   }
 };

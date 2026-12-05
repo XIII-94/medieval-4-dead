@@ -242,7 +242,8 @@ class GameClient {
 
       this.mats = createMaterialLibrary();
       this.bloodPool = new BloodDecalPool(this.scene);
-      this.particles = new ParticleSystem(this.scene);
+      this.particles = new ParticleSystem(this.scene, (bx, bz) => this.bloodPool.spawn(bx, bz));
+      this.input = new InputManager(this.canvas, (type, slot) => this._onLocalAction(type, slot), (ev) => this._onBowEvent(ev));
       this.corpses = new ZombieCorpseManager(this.scene, this.particles);
       this.raycaster = new THREE.Raycaster();
 
@@ -285,11 +286,16 @@ class GameClient {
       this.composer = new EffectComposer(this.renderer);
       this.composer.addPass(new RenderPass(this.scene, this.camera));
 
-      this.ssaoPass = new SSAOPass(this.scene, this.camera, window.innerWidth, window.innerHeight);
-      this.ssaoPass.kernelRadius = 10;
-      this.ssaoPass.minDistance = 0.002;
-      this.ssaoPass.maxDistance = 0.12;
-      this.composer.addPass(this.ssaoPass);
+      try {
+        this.ssaoPass = new SSAOPass(this.scene, this.camera, window.innerWidth, window.innerHeight);
+        this.ssaoPass.kernelRadius = 8;
+        this.ssaoPass.minDistance = 0.004;
+        this.ssaoPass.maxDistance = 0.1;
+        this.composer.addPass(this.ssaoPass);
+      } catch (e) {
+        console.warn('SSAOPass отключён на этом GPU:', e);
+        this.ssaoPass = null;
+      }
 
       this.bloomPass = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 0.46, 0.55, 0.7);
       this.composer.addPass(this.bloomPass);
@@ -311,14 +317,10 @@ class GameClient {
         this.camera.updateProjectionMatrix();
         this.renderer.setSize(window.innerWidth, window.innerHeight);
         this.composer.setSize(window.innerWidth, window.innerHeight);
-        this.ssaoPass.setSize(window.innerWidth, window.innerHeight);
+        if (this.ssaoPass) this.ssaoPass.setSize(window.innerWidth, window.innerHeight);
       });
 
-      this.input = new InputManager(
-        this.canvas,
-        (type, slot) => this._onLocalAction(type, slot),
-        (ev) => this._onBowEvent(ev)
-      );
+
       this.lastFrame = performance.now();
       requestAnimationFrame((t) => this._loop(t));
     } catch (err) {
@@ -485,6 +487,10 @@ class GameClient {
   _buildWorld(map) {
     this.map = map;
     this.playing = true;
+    this.audio.setZone('village');
+    this.audio.fadeMusic('in', 2.0);
+    this.particles.setAmbientType('ash');
+    this.particles.ambientOn(this.camera.position);
     if (this.menuGroup) { this.scene.remove(this.menuGroup); this.menuGroup = null; }
 
     for (const m of [...this.colliderMeshes, ...this.decorMeshes, ...this.doorMeshes.values(), ...this.propMeshes.values(), ...this.playerMeshes.values(), ...this.zombieMeshes.values()]) {
@@ -664,6 +670,7 @@ class GameClient {
       cross.style.setProperty('--ret-color', this.bowOverhold > 0.2 ? '#ff5544' : sweet ? '#ffe066' : '#f0e2c8');
 
       // Обновляем пунктирную баллистическую дугу стрелы (до 8 м)
+      if (this.bowOverhold > 0.5) this.audio.playOverholdTremor(this.net.localPos.x, this.net.localPos.y + 1, this.net.localPos.z);
       this._updateTrajectoryPreview(w);
     } else {
       this.trajLine.visible = false;
@@ -772,8 +779,14 @@ class GameClient {
       teamEl.appendChild(card);
     }
 
-    this.audio.setZone(snap.checkpoint);
-    this.audio.setCombatIntensity(snap.evacActive || snap.directorState === 'PEAK');
+    const zoneMap = ['village', 'forest', 'castle', 'port'];
+    const zoneName = zoneMap[snap.checkpoint] || 'village';
+    this.audio.setZone(zoneName);
+    this.particles.setAmbientType(zoneName === 'forest' ? 'leaf' : 'ash');
+    const mInt = snap.evacActive ? 1.0 : snap.directorState === 'PEAK' ? 0.85 : snap.directorState === 'BUILDUP' ? 0.35 : 0.1;
+    this.audio.setMusicIntensity(mInt);
+    const duckAmt = snap.evacActive ? 0.6 : snap.directorState === 'PEAK' ? 0.5 : (me && me.hp < me.maxHp * 0.35) ? 0.3 : 0;
+    this.audio.setAmbienceDuck(duckAmt);
     document.getElementById('ping-display').textContent = `${this.net.pingMs} мс`;
     this._drawMinimap(snap, me);
   }
@@ -782,9 +795,10 @@ class GameClient {
     if (ev.kind === 'hit') {
       const mat = ev.material || (ev.dmg < 20 ? 'metal' : 'flesh');
       const weight = ev.weight ?? (this.myMeleeWeapon === 'axe' || this.myMeleeWeapon === 'mace' ? 0.85 : 0.45);
-      this.particles.emit(ev.x, ev.y, ev.z, 12, 0x9e0b0b, 4.8, 14, 0.55, { size: 15 });
+      this.particles.blood(ev.x, ev.y, ev.z, { count: 12 });
+      if (mat === 'metal') this.particles.spark(ev.x, ev.y, ev.z, { count: 14, color: 0xdbeeff, speed: 6.5, life: 0.42 });
+      else this.particles.spark(ev.x, ev.y, ev.z, { count: 3, color: 0x9e0b0b, speed: 3.5, life: 0.3 });
       this.audio.playMeleeHit({ material: mat, weight, x: ev.x, y: ev.y, z: ev.z });
-      if (mat === 'metal') this.particles.emit(ev.x, ev.y, ev.z, 9, 0xffcc66, 6.5, 16, 0.45, { size: 9, bounce: 0.55 });
       if (this.damageNumbersEnabled) {
         this._spawnDamageNumber(ev.x, ev.y + 0.5, ev.z, ev.dmg, ev.headshot || ev.dmg >= 65, ev.isPlayer && ev.targetId === this.net.selfId);
       }
@@ -805,9 +819,11 @@ class GameClient {
       }
     } else if (ev.kind === 'shot') {
       this.audio.play3D(ev.weapon === 'crossbow' ? 'crossbow' : 'bow', ev.x, ev.y, ev.z);
+      this.particles.smoke(ev.x, ev.y, ev.z, { count: 1, rise: 0.4 });
     } else if (ev.kind === 'break') {
       this.audio.play3D('break', ev.x, ev.y, ev.z);
-      this.particles.emit(ev.x, ev.y, ev.z, 20, 0x7a5432, 6.2, 16, 0.85);
+      this.particles.dust(ev.x, ev.y, ev.z, { count: 18, color: 0x7a5432 });
+      this.particles.spark(ev.x, ev.y, ev.z, { count: 8, color: 0xb08050, speed: 5.5, life: 0.5 });
       this.feel.trigger('door_hit');
     } else if (ev.kind === 'sound') {
       this.audio.play3D(ev.sound, ev.x, ev.y, ev.z);
@@ -825,6 +841,8 @@ class GameClient {
     } else if (ev.kind === 'evac') {
       this.audio.play3D('horn', ev.x, ev.y, ev.z);
       this._showBanner('ЭВАКУАЦИЯ! ДЕРЖИТЕСЬ 35 СЕКУНД!');
+      this.particles.smoke(ev.x, ev.y + 1, ev.z, { count: 12, rise: 2.2 });
+      this.particles.fireWisp(ev.x, ev.y + 1, ev.z, { count: 10 });
     } else if (ev.kind === 'victory' || ev.kind === 'defeat') {
       document.getElementById('end-title').textContent = ev.kind === 'victory' ? 'ЭВАКУАЦИЯ УСПЕШНА!' : 'КОМАНДА ПАЛА';
       document.getElementById('end-desc').textContent = ev.kind === 'victory'
@@ -936,9 +954,11 @@ class GameClient {
         { lifeState: pNext.state, blocking: pNext.blocking, rolling: pNext.rolling, drawing: isSelf && this.bowDrawing ? this.bowCharge : 0 },
         dt,
         this.camera.position,
-        isSelf ? (isSprint) => {
-          this.audio.play3D('step', mesh.position.x, mesh.position.y, mesh.position.z);
-          if (isSprint) this.particles.emit(mesh.position.x, 0.12, mesh.position.z, 3, 0x5c5346, 1.4, 4, 0.35);
+        isSelf ? (sx, sy, sz, isSprint) => {
+          const segs = this.map?.segments || [];
+          const surf = sz < (segs[0]?.endZ || 110) ? 'dirt' : sz < (segs[1]?.endZ || 234) ? 'grass' : sz < (segs[2]?.endZ || 358) ? 'wood' : 'stone';
+          this.audio.playFootstep(sx, sy, sz, surf);
+          if (isSprint) this.particles.dust(sx, 0.12, sz, { count: 3 });
         } : null
       );
     }
@@ -972,6 +992,10 @@ class GameClient {
         const zName = CONFIG.ZOMBIES[m.userData.rig?.type]?.name || 'Нежить';
         this._pushKillFeed(`Отряд ⚔ ${zName}`);
         if (d < 3.0) this.feel.trigger('zombie_death_near');
+        this.particles.blood(m.position.x, m.position.y + 0.6, m.position.z, { count: 24 });
+        this.particles.dust(m.position.x, 0.2, m.position.z, { count: 8 });
+        this.particles.smoke(m.position.x, 0.5, m.position.z, { count: 3 });
+        this.audio.playZombieDeath(m.userData.rig?.type || 'peasant', m.position.x, m.position.y, m.position.z);
         this.corpses.spawnFromMesh(m, (dx / d) * 4.5, (dz / d) * 4.5);
         this.zombieMeshes.delete(id);
       }
@@ -1030,8 +1054,8 @@ class GameClient {
       }
       m.position.set(f.x, f.y, f.z);
       m.material = f.burning ? this.mats.fire : this.mats.oil;
-      if (f.burning && Math.random() < 0.45) {
-        this.particles.emit(f.x + (Math.random() - 0.5) * f.r, 0.2, f.z + (Math.random() - 0.5) * f.r, 1, 0xff7722, 1.8, -3, 0.5);
+      if (f.burning && Math.random() < 0.35) {
+        this.particles.fireWisp(f.x + (Math.random() - 0.5) * f.r, 0.2, f.z + (Math.random() - 0.5) * f.r, { count: 1 });
       }
     }
     for (const [id, m] of this.fireMeshes.entries()) {
@@ -1130,20 +1154,14 @@ class GameClient {
         const l = this.torchLights[idx];
         l.position.set(item.t.x, item.t.y + 0.3, item.t.z);
         l.intensity = 12 + Math.sin(tNow + idx * 1.7) * 1.8;
-        if (Math.random() < 0.04 && item.d < 22) {
-          this.particles.emit(item.t.x, item.t.y + 0.25, item.t.z, 1, 0xff9933, 0.8, -1.5, 0.65);
+        if (Math.random() < 0.05 && item.d < 22) {
+          this.particles.fireWisp(item.t.x, item.t.y + 0.2, item.t.z, { count: 1 });
+          if (Math.random() < 0.35) this.particles.smoke(item.t.x, item.t.y + 0.35, item.t.z, { count: 1, rise: 1.1 });
         }
       });
 
       // Атмосферный пепел/пыль вокруг камеры
-      if (Math.random() < 0.2) {
-        this.particles.emit(
-          target.x + (Math.random() - 0.5) * 18,
-          target.y + 2.5 + Math.random() * 3,
-          target.z + (Math.random() - 0.5) * 18,
-          1, 0x7c8694, 0.4, 0.6, 1.8
-        );
-      }
+      this.particles.ambientUpdate(this.camera.position, this.camera.quaternion, dt);
     }
 
     const fwd = new THREE.Vector3();
@@ -1192,12 +1210,18 @@ class GameClient {
 
     this.corpses.update(visDt);
     this.bloodPool.update(visDt);
-    this.particles.update(visDt);
+    this.particles.update(visDt, this.camera.quaternion);
 
     this.damageFlash = Math.max(0, this.damageFlash - rawDt * 2.0);
     this.postPass.uniforms.uDamage.value = this.damageFlash;
     this.postPass.uniforms.uLowHp.value = this.lowHpFactor;
-    this.composer.render();
+    try {
+      this.composer.render();
+    } catch (renderErr) {
+      console.warn('Пост-обработка отключена из-за ошибки WebGL:', renderErr);
+      if (this.ssaoPass) this.ssaoPass.enabled = false;
+      this.renderer.render(this.scene, this.camera);
+    }
   }
 }
 

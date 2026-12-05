@@ -506,7 +506,7 @@ export function animateCharacter(mesh, state, dt, cameraPos = null, onStep = nul
   const curCos = Math.cos(rig.walkPhase);
 
   if (onStep && isMoving && ((prevSin < 0 && curSin >= 0) || (prevSin > 0 && curSin <= 0))) {
-    onStep(speed > 6.8);
+    onStep(px, mesh.position.y, pz, speed > 6.8);
   }
 
   // Продвижение 3-фазного взмаха с учётом «веса» оружия

@@ -16,7 +16,7 @@ export class QualityManager {
 
     this.ladder = CONFIG.GRAPHICS.QUALITY_LADDER;
     this.hyst = CONFIG.GRAPHICS.HYSTERESIS;
-    this.mode = localStorage.getItem('m4d_quality') || CONFIG.GRAPHICS.QUALITY_MODE_DEFAULT;
+    this.mode = (localStorage.getItem('m4d_quality') || CONFIG.GRAPHICS.QUALITY_MODE_DEFAULT).toLowerCase();
     if (!['auto', 'ultra', 'high', 'medium', 'low'].includes(this.mode)) this.mode = 'auto';
 
     this.level = this.mode === 'auto' ? 0 : MODE_TO_LEVEL[this.mode];
@@ -80,6 +80,7 @@ export class QualityManager {
 
     this.targetDpr = Math.min(window.devicePixelRatio || 1, step.dpr);
     if (particles?.setEmitMultiplier) particles.setEmitMultiplier(step.particleMult);
+    if (particles?.setAmbientEnabled) particles.setAmbientEnabled(clamped < 5);
 
     this._updateIndicator(pulse && degraded);
     if (this.onLevelChange) this.onLevelChange(this.level, this.getCurrentLabel());
