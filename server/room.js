@@ -1,0 +1,991 @@
+import { CONFIG } from '../shared/config.js';
+import { MSG } from '../shared/protocol.js';
+import { generateMap } from '../shared/mapGen.js';
+import { calcMeleeDamage, calcRangedDamage, clamp, dist2D, dist3D } from '../shared/combat.js';
+import { PhysicsWorld } from './physics.js';
+import { AIDirector } from './director.js';
+
+export class GameRoom {
+  constructor(code, io) {
+    this.code = code;
+    this.io = io;
+    this.seed = `${code}_${Math.floor(Math.random() * 99999)}`;
+    this.phase = 'lobby';
+    this.players = new Map();
+    this.zombies = new Map();
+    this.projectiles = new Map();
+    this.fires = new Map();
+    this.interactives = new Map();
+    this.history = [];
+    this.map = null;
+    this.physics = null;
+    this.director = null;
+    this.checkpointSegment = 0;
+    this.evacActive = false;
+    this.evacTimer = CONFIG.MAP.EVAC_HOLD_SECONDS;
+    this.nextEntityId = 1;
+    this.simInterval = null;
+    this.snapAccum = 0;
+    this.serverTime = 0;
+    this.hostId = null;
+  }
+
+  addPlayer(socket, name) {
+    if (this.phase === 'playing') {
+      const bot = [...this.players.values()].find((p) => p.isBot);
+      if (bot) {
+        this.players.delete(bot.id);
+        const body = this.physics.bodies.get(bot.id);
+        const col = this.physics.colliders.get(bot.id);
+        if (body && col) {
+          this.physics.bodies.delete(bot.id);
+          this.physics.colliders.delete(bot.id);
+          this.physics.bodies.set(socket.id, body);
+          this.physics.colliders.set(socket.id, col);
+          this.physics.colliderToEntity.set(col.handle, { type: 'player', id: socket.id });
+        }
+        bot.id = socket.id;
+        bot.name = name || 'Герой';
+        bot.isBot = false;
+        this.players.set(socket.id, bot);
+        socket.join(this.code);
+        socket.emit(MSG.GAME_INIT, { map: this.map, selfId: socket.id, seed: this.seed });
+        this.broadcastRoomState();
+        return true;
+      }
+      return false;
+    }
+
+    if (this.players.size >= CONFIG.NET.MAX_PLAYERS) return false;
+    if (!this.hostId) this.hostId = socket.id;
+
+    const classes = Object.keys(CONFIG.CLASSES);
+    const defaultCls = classes[this.players.size % classes.length];
+    const player = this._createPlayerData(socket.id, name || `Игрок ${this.players.size + 1}`, defaultCls, false);
+    this.players.set(socket.id, player);
+    socket.join(this.code);
+    this.broadcastRoomState();
+    return true;
+  }
+
+  _createPlayerData(id, name, cls, isBot) {
+    const c = CONFIG.CLASSES[cls] || CONFIG.CLASSES.swordsman;
+    const maxHp = CONFIG.SURVIVAL.BASE_HP + c.maxHpBonus;
+    const rangedCfg = CONFIG.RANGED_WEAPONS[c.startRanged];
+    return {
+      id, name, cls, isBot, ready: false,
+      x: 0, y: 1.2, z: 4, vx: 0, vy: 0, vz: 0, yaw: 0, pitch: 0,
+      hp: maxHp, maxHp, stamina: CONFIG.PHYSICS.MAX_STAMINA,
+      state: 'alive', reviveProg: 0,
+      melee: c.startMelee, ranged: c.startRanged, ammo: rangedCfg.ammoMax,
+      cons: { ...c.startConsumables }, hasShield: c.hasShield,
+      blocking: false, rolling: false, rollTimer: 0, rollCd: 0,
+      coyoteTimer: 0, jumpBufTimer: 0, attackCd: 0, reloadCd: 0,
+      grabbedBy: null, ackSeq: 0,
+      input: { moveX: 0, moveZ: 0, yaw: 0, pitch: 0, jump: false, sprint: false, roll: false, block: false, interact: false }
+    };
+  }
+
+  removePlayer(socketId) {
+    const p = this.players.get(socketId);
+    if (!p) return;
+
+    if (this.phase === 'playing') {
+      p.isBot = true;
+      p.name = `[БОТ] ${p.name}`;
+      p.input = { moveX: 0, moveZ: 0, yaw: p.yaw, pitch: 0, jump: false, sprint: false, roll: false, block: false, interact: false };
+      this.io.to(this.code).emit(MSG.CHAT_BROADCAST, { sender: 'СИСТЕМА', text: `${p.name} заменил отключившегося игрока.` });
+      const anyHumans = [...this.players.values()].some((pl) => !pl.isBot);
+      if (!anyHumans) this.destroy();
+    } else {
+      this.players.delete(socketId);
+      if (this.hostId === socketId) {
+        const first = this.players.keys().next().value;
+        this.hostId = first || null;
+      }
+      this.broadcastRoomState();
+    }
+  }
+
+  selectClass(socketId, cls) {
+    const p = this.players.get(socketId);
+    if (!p || !CONFIG.CLASSES[cls] || this.phase !== 'lobby') return;
+    const updated = this._createPlayerData(p.id, p.name, cls, p.isBot);
+    updated.ready = p.ready;
+    this.players.set(socketId, updated);
+    this.broadcastRoomState();
+  }
+
+  toggleReady(socketId) {
+    const p = this.players.get(socketId);
+    if (!p || this.phase !== 'lobby') return;
+    p.ready = !p.ready;
+    this.broadcastRoomState();
+  }
+
+  startGame(fromCheckpoint = false) {
+    if (!fromCheckpoint) {
+      this.checkpointSegment = 0;
+      this.map = generateMap(this.seed);
+    }
+    if (this.physics) this.physics.dispose();
+    this.physics = new PhysicsWorld(this.map);
+    this.director = new AIDirector(this.seed);
+    this.zombies.clear();
+    this.projectiles.clear();
+    this.fires.clear();
+    this.history = [];
+    this.evacActive = false;
+    this.evacTimer = CONFIG.MAP.EVAC_HOLD_SECONDS;
+    this.phase = 'playing';
+
+    this.interactives.clear();
+    for (const inter of this.map.interactives) {
+      this.interactives.set(inter.id, { ...inter });
+    }
+
+    const spawnBaseZ = this.checkpointSegment === 0 ? 4.0 : this.map.segments[this.checkpointSegment].startZ + 4.0;
+
+    let idx = 0;
+    for (const p of this.players.values()) {
+      const c = CONFIG.CLASSES[p.cls];
+      p.maxHp = CONFIG.SURVIVAL.BASE_HP + c.maxHpBonus;
+      p.hp = p.maxHp;
+      p.stamina = CONFIG.PHYSICS.MAX_STAMINA;
+      p.state = 'alive';
+      p.reviveProg = 0;
+      p.grabbedBy = null;
+      p.x = (idx - 1.5) * 2.0;
+      p.y = 1.4;
+      p.z = spawnBaseZ;
+      this.physics.createCharacterBody(
+        p.id, 'player', p.x, p.y, p.z,
+        CONFIG.PHYSICS.PLAYER_RADIUS, CONFIG.PHYSICS.PLAYER_HALF_HEIGHT
+      );
+      idx++;
+    }
+
+    for (const [id, p] of this.players.entries()) {
+      if (!p.isBot) {
+        this.io.to(id).emit(MSG.GAME_INIT, { map: this.map, selfId: id, seed: this.seed });
+      }
+    }
+
+    this.broadcastRoomState();
+    this._startLoop();
+  }
+
+  _startLoop() {
+    if (this.simInterval) clearInterval(this.simInterval);
+    const dt = 1 / CONFIG.NET.SIM_HZ;
+    this.simInterval = setInterval(() => this._tick(dt), 1000 / CONFIG.NET.SIM_HZ);
+  }
+
+  handleInput(socketId, data) {
+    const p = this.players.get(socketId);
+    if (!p || p.isBot || this.phase !== 'playing') return;
+    p.input = {
+      moveX: clamp(Number(data.moveX) || 0, -1, 1),
+      moveZ: clamp(Number(data.moveZ) || 0, -1, 1),
+      yaw: Number(data.yaw) || 0,
+      pitch: clamp(Number(data.pitch) || 0, -1.2, 1.2),
+      jump: !!data.jump,
+      sprint: !!data.sprint,
+      roll: !!data.roll,
+      block: !!data.block,
+      interact: !!data.interact
+    };
+    p.ackSeq = data.seq || p.ackSeq;
+    if (p.input.jump) p.jumpBufTimer = CONFIG.PHYSICS.JUMP_BUFFER;
+  }
+
+  handleAction(socketId, action) {
+    const p = this.players.get(socketId);
+    if (!p || this.phase !== 'playing' || p.state === 'dead') return;
+    if (p.grabbedBy) return;
+
+    if (action.type === 'melee' && p.state === 'alive') this._performMelee(p, action.dir);
+    else if (action.type === 'ranged') this._performRanged(p, action.origin, action.dir, action.clientTime);
+    else if (action.type === 'throw' && p.state === 'alive') this._performThrow(p, action.slot, action.origin, action.dir);
+    else if (action.type === 'medkit' && p.state === 'alive') this._useMedkit(p);
+    else if (action.type === 'interact' && p.state === 'alive') this._performInteract(p);
+  }
+
+  _performMelee(p, dirArr) {
+    if (p.attackCd > 0) return;
+    const w = CONFIG.MELEE_WEAPONS[p.melee] || CONFIG.MELEE_WEAPONS.sword;
+    const c = CONFIG.CLASSES[p.cls];
+    if (p.stamina < w.stamina) return;
+
+    p.stamina -= w.stamina;
+    p.attackCd = w.cooldown;
+    this.director.addNoise(w.noise);
+    this.broadcastEvent({ kind: 'sound', sound: 'melee', x: p.x, y: p.y, z: p.z, weapon: p.melee });
+
+    const fwdX = dirArr ? dirArr[0] : -Math.sin(p.yaw);
+    const fwdZ = dirArr ? dirArr[2] : -Math.cos(p.yaw);
+    const range = w.range * c.meleeRangeMult;
+
+    for (const z of this.zombies.values()) {
+      const dx = z.x - p.x;
+      const dz = z.z - p.z;
+      const d = Math.hypot(dx, dz);
+      if (d > range + z.radius) continue;
+      const dot = (dx * fwdX + dz * fwdZ) / (d || 1);
+      if (dot < Math.cos(w.arc)) continue;
+      const dmg = calcMeleeDamage(p.melee, p.cls, CONFIG.ZOMBIES[z.type].armor, false);
+      this._damageZombie(z, dmg, p.id, { x: (dx / (d || 1)) * w.knockback, z: (dz / (d || 1)) * w.knockback });
+    }
+
+    for (const d of this.physics.doors.values()) {
+      if (!d.alive) continue;
+      if (dist2D(p.x, p.z, d.baseX, d.baseZ) <= range + 1.4) {
+        const res = this.physics.damageDoor(d.id, w.damage * 0.85);
+        if (res) this.broadcastEvent({ kind: 'break', target: 'door', ...res });
+      }
+    }
+    for (const pr of this.physics.props.values()) {
+      if (!pr.alive) continue;
+      const pos = pr.body.translation();
+      if (dist2D(p.x, p.z, pos.x, pos.z) <= range + 1.0) {
+        const res = this.physics.damageProp(pr.id, w.damage, { x: fwdX * 14, y: 3, z: fwdZ * 14 });
+        if (res) this.broadcastEvent({ kind: 'break', target: 'prop', ...res });
+      }
+    }
+  }
+
+  _performRanged(p, originArr, dirArr, clientTime) {
+    if (p.attackCd > 0 || p.ammo <= 0) return;
+    const w = CONFIG.RANGED_WEAPONS[p.ranged] || CONFIG.RANGED_WEAPONS.bow;
+    const c = CONFIG.CLASSES[p.cls];
+    p.ammo -= 1;
+    p.attackCd = w.cooldown * c.rangedReloadMult;
+    this.director.addNoise(w.noise);
+
+    const origin = { x: p.x, y: p.y + 0.55, z: p.z };
+    const len = Math.hypot(dirArr[0], dirArr[1], dirArr[2]) || 1;
+    const spread = w.spread;
+    const dir = {
+      x: dirArr[0] / len + (Math.random() - 0.5) * spread,
+      y: dirArr[1] / len + (Math.random() - 0.5) * spread,
+      z: dirArr[2] / len + (Math.random() - 0.5) * spread
+    };
+
+    this.broadcastEvent({ kind: 'shot', weapon: p.ranged, x: origin.x, y: origin.y, z: origin.z, dx: dir.x, dy: dir.y, dz: dir.z });
+
+    if (w.hitscan) {
+      const rewindMs = clamp(this.serverTime * 1000 - (clientTime || this.serverTime * 1000), 0, CONFIG.NET.LAG_COMP_MAX_MS);
+      const targetTime = this.serverTime - rewindMs / 1000;
+      const snapshot = this._getHistoryAt(targetTime);
+      const wallHit = this.physics.raycastStatic(origin, dir, 65);
+      const maxDist = wallHit ? wallHit.toi : 65;
+
+      let bestZ = null;
+      let bestDist = maxDist;
+      let headshot = false;
+
+      for (const z of this.zombies.values()) {
+        const hist = snapshot?.get(z.id) || { x: z.x, y: z.y, z: z.z };
+        const hit = this._raySphere(origin, dir, { x: hist.x, y: hist.y + 0.35, z: hist.z }, z.radius + 0.38);
+        if (hit && hit < bestDist) {
+          bestDist = hit;
+          bestZ = z;
+          headshot = (origin.y + dir.y * hit) > hist.y + 0.45;
+        }
+      }
+
+      if (bestZ) {
+        const dmg = calcRangedDamage(p.ranged, p.cls, CONFIG.ZOMBIES[bestZ.type].armor, headshot);
+        this._damageZombie(bestZ, dmg, p.id, { x: dir.x * 4, z: dir.z * 4 }, headshot);
+      } else if (wallHit && wallHit.meta.type === 'prop') {
+        const res = this.physics.damageProp(wallHit.meta.id, w.damage, { x: dir.x * 10, y: 2, z: dir.z * 10 });
+        if (res) this.broadcastEvent({ kind: 'break', target: 'prop', ...res });
+      }
+    } else {
+      const id = `proj_${this.nextEntityId++}`;
+      this.projectiles.set(id, {
+        id, kind: p.ranged, ownerId: p.id, ownerCls: p.cls, fromZombie: false,
+        x: origin.x, y: origin.y, z: origin.z,
+        vx: dir.x * w.speed, vy: dir.y * w.speed, vz: dir.z * w.speed,
+        gravity: w.gravity, damage: w.damage, fire: !!w.fire, stun: w.stun || 0, ttl: 4.0
+      });
+    }
+  }
+
+  _performThrow(p, slot, originArr, dirArr) {
+    const mapSlot = { 1: 'torch', 2: 'oil_pot', 3: 'stone' };
+    const kind = mapSlot[slot] || slot;
+    if (!CONFIG.THROWABLES[kind] || !p.cons[kind] || p.cons[kind] <= 0) return;
+
+    p.cons[kind] -= 1;
+    const cfg = CONFIG.THROWABLES[kind];
+    this.director.addNoise(cfg.noise || 10);
+    const len = Math.hypot(dirArr[0], dirArr[1], dirArr[2]) || 1;
+    const id = `proj_${this.nextEntityId++}`;
+    this.projectiles.set(id, {
+      id, kind, ownerId: p.id, ownerCls: p.cls, fromZombie: false, isThrowable: true,
+      x: p.x, y: p.y + 0.7, z: p.z,
+      vx: (dirArr[0] / len) * cfg.speed,
+      vy: (dirArr[1] / len) * cfg.speed + 3.2,
+      vz: (dirArr[2] / len) * cfg.speed,
+      gravity: cfg.gravity, damage: cfg.damage || 0, radius: cfg.radius || 2.0,
+      fire: !!cfg.fire, oil: !!cfg.oil, stun: cfg.stun || 0, ttl: 5.0
+    });
+    this.broadcastEvent({ kind: 'sound', sound: 'throw', x: p.x, y: p.y, z: p.z });
+  }
+
+  _useMedkit(p) {
+    if (!p.cons.medkit || p.cons.medkit <= 0 || p.hp >= p.maxHp) return;
+    p.cons.medkit -= 1;
+    p.hp = Math.min(p.maxHp, p.hp + CONFIG.SURVIVAL.MEDKIT_HEAL);
+    this.broadcastEvent({ kind: 'sound', sound: 'heal', x: p.x, y: p.y, z: p.z });
+  }
+
+  _performInteract(p) {
+    for (const d of this.physics.doors.values()) {
+      if (d.alive && dist2D(p.x, p.z, d.baseX, d.baseZ) < 3.0) {
+        this.physics.toggleDoor(d.id);
+        this.broadcastEvent({ kind: 'sound', sound: 'door', x: d.baseX, y: d.baseY, z: d.baseZ });
+        return;
+      }
+    }
+
+    for (const cache of this.map.weaponCaches) {
+      if (dist2D(p.x, p.z, cache.x, cache.z) < 2.8) {
+        p.melee = cache.melee;
+        p.ranged = cache.ranged;
+        p.ammo = CONFIG.RANGED_WEAPONS[cache.ranged].ammoMax;
+        p.cons.torch = Math.min(3, (p.cons.torch || 0) + 1);
+        this.broadcastEvent({ kind: 'pickup', playerId: p.id, melee: p.melee, ranged: p.ranged, x: cache.x, y: cache.y, z: cache.z });
+        return;
+      }
+    }
+
+    for (const inter of this.interactives.values()) {
+      if (inter.kind === 'drawbridge' && inter.state === 'raised') {
+        if (dist2D(p.x, p.z, inter.leverX, inter.leverZ) < 3.2) {
+          inter.state = 'lowering';
+          this.director.addNoise(95);
+          this.broadcastEvent({ kind: 'sound', sound: 'horn', x: inter.x, y: 1, z: inter.z });
+          this.io.to(this.code).emit(MSG.CHAT_BROADCAST, { sender: 'СИСТЕМА', text: 'Подъёмный мост опускается! Держите оборону!' });
+          return;
+        }
+      } else if (inter.kind === 'safe_room_gate' && inter.state === 'open') {
+        if (dist2D(p.x, p.z, inter.x, inter.z) < 4.5 || dist2D(p.x, p.z, inter.x, inter.exitZ) < 4.5) {
+          inter.state = 'exit_open';
+          this.physics.openSafeRoomExit(inter.id);
+          this._activateCheckpoint(inter.segment + 1);
+          return;
+        }
+      } else if (inter.kind === 'evac_horn' && inter.state === 'idle') {
+        if (dist2D(p.x, p.z, inter.x, inter.z) < 4.0) {
+          inter.state = 'active';
+          this.evacActive = true;
+          this.director.addNoise(110);
+          this.broadcastEvent({ kind: 'evac', active: true, x: inter.x, y: inter.y, z: inter.z });
+          this.io.to(this.code).emit(MSG.CHAT_BROADCAST, { sender: 'СИСТЕМА', text: 'Горн прозвучал! Корабль отплывает через 35 секунд!' });
+          return;
+        }
+      }
+    }
+  }
+
+  _activateCheckpoint(nextSegment) {
+    this.checkpointSegment = Math.max(this.checkpointSegment, nextSegment);
+    const seg = this.map.segments[this.checkpointSegment];
+    for (const p of this.players.values()) {
+      if (p.state === 'dead') {
+        p.state = 'alive';
+        p.hp = Math.round(p.maxHp * 0.6);
+        const body = this.physics.bodies.get(p.id);
+        if (body) body.setTranslation({ x: 0, y: 1.4, z: seg.startZ + 2 }, true);
+      } else {
+        p.hp = Math.max(p.hp, Math.round(p.maxHp * CONFIG.SURVIVAL.CHECKPOINT_HEAL_RATIO));
+        if (p.state === 'downed') p.state = 'alive';
+      }
+      p.ammo = CONFIG.RANGED_WEAPONS[p.ranged].ammoMax;
+      p.cons.medkit = Math.min(2, (p.cons.medkit || 0) + 1);
+    }
+    this.broadcastEvent({ kind: 'checkpoint', segment: this.checkpointSegment });
+    this.io.to(this.code).emit(MSG.CHAT_BROADCAST, { sender: 'СИСТЕМА', text: 'Чекпоинт достигнут! Боезапас и здоровье пополнены.' });
+  }
+
+  spawnZombie(type, x, y, z) {
+    const cfg = CONFIG.ZOMBIES[type] || CONFIG.ZOMBIES.peasant;
+    const id = `z_${this.nextEntityId++}`;
+    this.physics.createCharacterBody(id, 'zombie', x, y, z, cfg.radius, cfg.height * 0.36);
+    this.zombies.set(id, {
+      id, type, x, y, z, yaw: 0, hp: cfg.hp, maxHp: cfg.hp, radius: cfg.radius,
+      state: 'chase', attackCd: 0, specialCd: 2.0,
+      burning: 0, stunned: 0, grabbingPlayerId: null, targetId: null
+    });
+  }
+
+  _damageZombie(z, dmg, attackerId, knockback = null, headshot = false) {
+    z.hp -= dmg;
+    this.broadcastEvent({ kind: 'hit', targetId: z.id, x: z.x, y: z.y + 0.6, z: z.z, dmg, headshot });
+
+    if (z.grabbingPlayerId && dmg >= 15) {
+      const gp = this.players.get(z.grabbingPlayerId);
+      if (gp) gp.grabbedBy = null;
+      z.grabbingPlayerId = null;
+    }
+
+    if (knockback) {
+      const rb = this.physics.bodies.get(z.id);
+      if (rb) rb.applyImpulse({ x: knockback.x, y: 1.5, z: knockback.z }, true);
+    }
+
+    if (z.hp <= 0) {
+      if (z.grabbingPlayerId) {
+        const gp = this.players.get(z.grabbingPlayerId);
+        if (gp) gp.grabbedBy = null;
+      }
+      this.physics.removeBody(z.id);
+      this.zombies.delete(z.id);
+    }
+  }
+
+  _damagePlayer(p, dmg, knockback = null) {
+    if (p.state === 'dead' || p.rolling) return;
+    let finalDmg = dmg;
+    if (p.blocking && p.hasShield && p.stamina > 8) {
+      finalDmg = Math.round(dmg * (1 - CONFIG.PHYSICS.BLOCK_DAMAGE_REDUCTION));
+      p.stamina = Math.max(0, p.stamina - 12);
+      this.broadcastEvent({ kind: 'sound', sound: 'block', x: p.x, y: p.y, z: p.z });
+    }
+    p.hp -= finalDmg;
+    this.director.onTeamDamaged(finalDmg);
+    this.broadcastEvent({ kind: 'hit', targetId: p.id, x: p.x, y: p.y + 0.6, z: p.z, dmg: finalDmg, isPlayer: true });
+
+    if (knockback) {
+      const rb = this.physics.bodies.get(p.id);
+      if (rb) rb.applyImpulse({ x: knockback.x, y: 2.5, z: knockback.z }, true);
+    }
+
+    if (p.hp <= 0) {
+      if (p.state === 'alive') {
+        p.state = 'downed';
+        p.hp = CONFIG.SURVIVAL.DOWNED_HP;
+        p.reviveProg = 0;
+        this.io.to(this.code).emit(MSG.CHAT_BROADCAST, { sender: 'СИСТЕМА', text: `${p.name} ранен (downed)! Поднимите союзника (E)!` });
+      } else if (p.state === 'downed') {
+        p.state = 'dead';
+        p.hp = 0;
+        this.io.to(this.code).emit(MSG.CHAT_BROADCAST, { sender: 'СИСТЕМА', text: `${p.name} пал в бою. Ожидает спасения на следующем чекпоинте.` });
+      }
+    }
+  }
+
+  _tick(dt) {
+    if (this.phase !== 'playing') return;
+    this.serverTime += dt;
+
+    for (const p of this.players.values()) {
+      if (p.isBot) this._updateBotAI(p, dt);
+      this._updatePlayer(p, dt);
+    }
+    for (const z of this.zombies.values()) this._updateZombie(z, dt);
+    this._updateProjectiles(dt);
+    this._updateFires(dt);
+    this._updateInteractives(dt);
+
+    this.physics.step(dt);
+
+    for (const p of this.players.values()) {
+      const rb = this.physics.bodies.get(p.id);
+      if (!rb) continue;
+      const pos = rb.translation();
+      p.x = pos.x; p.y = pos.y; p.z = pos.z;
+    }
+
+    const zSnap = new Map();
+    for (const z of this.zombies.values()) {
+      const rb = this.physics.bodies.get(z.id);
+      if (!rb) continue;
+      const pos = rb.translation();
+      z.x = pos.x; z.y = pos.y; z.z = pos.z;
+      zSnap.set(z.id, { x: z.x, y: z.y, z: z.z });
+    }
+    this.history.push({ t: this.serverTime, zombies: zSnap });
+    const minHistTime = this.serverTime - CONFIG.NET.HISTORY_BUFFER_MS / 1000;
+    while (this.history.length > 0 && this.history[0].t < minHistTime) this.history.shift();
+
+    this.director.update(dt, this);
+
+    const anyActive = [...this.players.values()].some((p) => p.state === 'alive');
+    if (!anyActive) {
+      this.phase = 'defeat';
+      this.broadcastEvent({ kind: 'defeat', checkpoint: this.checkpointSegment });
+      this.broadcastRoomState();
+      setTimeout(() => {
+        if (this.phase === 'defeat') this.startGame(true);
+      }, 4500);
+      return;
+    }
+
+    if (this.evacActive) {
+      this.evacTimer = Math.max(0, this.evacTimer - dt);
+      if (this.evacTimer <= 0 && this.map.evacZone) {
+        const ez = this.map.evacZone;
+        const inZone = [...this.players.values()].some(
+          (p) => p.state === 'alive' && dist2D(p.x, p.z, ez.x, ez.z) <= ez.radius
+        );
+        if (inZone) {
+          this.phase = 'victory';
+          this.broadcastEvent({ kind: 'victory' });
+          this.broadcastRoomState();
+          return;
+        }
+      }
+    }
+
+    this.snapAccum += dt;
+    if (this.snapAccum >= 1 / CONFIG.NET.SNAPSHOT_HZ) {
+      this.snapAccum = 0;
+      this._broadcastSnapshot();
+    }
+  }
+
+  _updatePlayer(p, dt) {
+    const rb = this.physics.bodies.get(p.id);
+    if (!rb) return;
+    const c = CONFIG.CLASSES[p.cls];
+
+    p.attackCd = Math.max(0, p.attackCd - dt);
+    p.rollCd = Math.max(0, p.rollCd - dt);
+    p.jumpBufTimer = Math.max(0, p.jumpBufTimer - dt);
+
+    if (p.state === 'dead') {
+      rb.setLinvel({ x: 0, y: 0, z: 0 }, true);
+      return;
+    }
+
+    if (p.state === 'downed') {
+      p.hp -= CONFIG.SURVIVAL.DOWNED_BLEED_PER_SEC * dt;
+      if (p.hp <= 0) { p.state = 'dead'; p.hp = 0; }
+      rb.setLinvel({ x: 0, y: rb.linvel().y, z: 0 }, true);
+      return;
+    }
+
+    if (p.input.interact) {
+      for (const ally of this.players.values()) {
+        if (ally.id !== p.id && ally.state === 'downed' && dist2D(p.x, p.z, ally.x, ally.z) <= CONFIG.SURVIVAL.REVIVE_RANGE) {
+          ally.reviveProg += dt / CONFIG.SURVIVAL.REVIVE_TIME;
+          if (ally.reviveProg >= 1) {
+            ally.state = 'alive';
+            ally.hp = CONFIG.SURVIVAL.REVIVE_HP;
+            ally.reviveProg = 0;
+            this.broadcastEvent({ kind: 'sound', sound: 'heal', x: ally.x, y: ally.y, z: ally.z });
+          }
+          break;
+        }
+      }
+    }
+
+    if (p.grabbedBy) {
+      const monk = this.zombies.get(p.grabbedBy);
+      if (!monk) {
+        p.grabbedBy = null;
+      } else {
+        const dx = monk.x - p.x;
+        const dz = monk.z - p.z;
+        const d = Math.hypot(dx, dz) || 1;
+        rb.setLinvel({ x: (dx / d) * CONFIG.ZOMBIES.monk.dragSpeed, y: rb.linvel().y, z: (dz / d) * CONFIG.ZOMBIES.monk.dragSpeed }, true);
+        return;
+      }
+    }
+
+    const grounded = this.physics.isGrounded(rb, CONFIG.PHYSICS.PLAYER_HALF_HEIGHT, CONFIG.PHYSICS.PLAYER_RADIUS);
+    p.coyoteTimer = grounded ? CONFIG.PHYSICS.COYOTE_TIME : Math.max(0, p.coyoteTimer - dt);
+
+    p.yaw = p.input.yaw;
+    p.pitch = p.input.pitch;
+    p.blocking = p.input.block && p.hasShield && p.stamina > 5 && !p.rolling;
+
+    if (p.blocking) {
+      p.stamina = Math.max(0, p.stamina - CONFIG.PHYSICS.BLOCK_STAMINA_DRAIN * dt);
+    } else if (!p.rolling) {
+      p.stamina = Math.min(CONFIG.PHYSICS.MAX_STAMINA, p.stamina + CONFIG.PHYSICS.STAMINA_REGEN * c.staminaRegenMult * dt);
+    }
+
+    if (p.input.roll && p.rollCd <= 0 && !p.rolling && p.stamina >= CONFIG.PHYSICS.ROLL_STAMINA) {
+      p.rolling = true;
+      p.rollTimer = CONFIG.PHYSICS.ROLL_DURATION;
+      p.rollCd = CONFIG.PHYSICS.ROLL_COOLDOWN;
+      p.stamina -= CONFIG.PHYSICS.ROLL_STAMINA;
+      this.broadcastEvent({ kind: 'sound', sound: 'step', x: p.x, y: p.y, z: p.z });
+    }
+
+    const sin = Math.sin(p.yaw);
+    const cos = Math.cos(p.yaw);
+    let moveX = p.input.moveX * cos - p.input.moveZ * sin;
+    let moveZ = -p.input.moveX * sin - p.input.moveZ * cos;
+    const mag = Math.hypot(moveX, moveZ);
+    if (mag > 0.001) { moveX /= mag; moveZ /= mag; }
+
+    let speed = CONFIG.PHYSICS.PLAYER_SPEED;
+    if (p.rolling) {
+      p.rollTimer -= dt;
+      if (p.rollTimer <= 0) p.rolling = false;
+      speed = CONFIG.PHYSICS.ROLL_SPEED;
+      if (mag < 0.01) { moveX = -sin; moveZ = -cos; }
+    } else if (p.blocking) {
+      speed *= 0.55;
+    } else if (p.input.sprint && p.stamina > 10 && mag > 0.1) {
+      speed *= CONFIG.PHYSICS.PLAYER_SPRINT_MULT;
+      p.stamina = Math.max(0, p.stamina - 14 * dt);
+    }
+
+    let vy = rb.linvel().y;
+    if (p.jumpBufTimer > 0 && p.coyoteTimer > 0) {
+      vy = CONFIG.PHYSICS.JUMP_SPEED;
+      p.jumpBufTimer = 0;
+      p.coyoteTimer = 0;
+    }
+
+    rb.setLinvel({ x: moveX * speed, y: vy, z: moveZ * speed }, true);
+  }
+
+  _updateBotAI(bot) {
+    if (bot.state !== 'alive') return;
+    const downed = [...this.players.values()].find((a) => a.id !== bot.id && a.state === 'downed');
+    const leader = downed || [...this.players.values()].find((a) => !a.isBot && a.state === 'alive');
+
+    let nearestZ = null;
+    let minD = 12;
+    for (const z of this.zombies.values()) {
+      const d = dist2D(bot.x, bot.z, z.x, z.z);
+      if (d < minD) { minD = d; nearestZ = z; }
+    }
+
+    bot.input.interact = false;
+    bot.input.sprint = false;
+    bot.input.moveX = 0;
+    bot.input.moveZ = 0;
+
+    if (downed && dist2D(bot.x, bot.z, downed.x, downed.z) <= CONFIG.SURVIVAL.REVIVE_RANGE) {
+      bot.input.interact = true;
+      return;
+    }
+
+    if (nearestZ && minD < 3.0) {
+      bot.input.yaw = Math.atan2(-(nearestZ.x - bot.x), -(nearestZ.z - bot.z));
+      this._performMelee(bot, [(nearestZ.x - bot.x) / minD, 0, (nearestZ.z - bot.z) / minD]);
+      return;
+    }
+
+    const target = downed || (nearestZ && minD < 8 ? nearestZ : leader);
+    if (target) {
+      const dx = target.x - bot.x;
+      const dz = target.z - bot.z;
+      const d = Math.hypot(dx, dz);
+      if (d > (downed ? 1.5 : 3.2)) {
+        bot.input.yaw = Math.atan2(-dx, -dz);
+        bot.input.moveZ = 1;
+      }
+    }
+  }
+
+  _updateZombie(z, dt) {
+    const rb = this.physics.bodies.get(z.id);
+    if (!rb) return;
+    const cfg = CONFIG.ZOMBIES[z.type];
+
+    z.attackCd = Math.max(0, z.attackCd - dt);
+    z.specialCd = Math.max(0, z.specialCd - dt);
+
+    if (z.burning > 0) {
+      z.burning -= dt;
+      this._damageZombie(z, CONFIG.SURVIVAL.FIRE_DPS * dt, null);
+      if (z.hp <= 0) return;
+    }
+    if (z.stunned > 0) {
+      z.stunned -= dt;
+      rb.setLinvel({ x: 0, y: rb.linvel().y, z: 0 }, true);
+      return;
+    }
+
+    let target = null;
+    let bestD = Infinity;
+    for (const p of this.players.values()) {
+      if (p.state === 'dead') continue;
+      const d = dist2D(z.x, z.z, p.x, p.z);
+      if (d < bestD) { bestD = d; target = p; }
+    }
+    if (!target) return;
+    z.targetId = target.id;
+
+    const dx = target.x - z.x;
+    const dz = target.z - z.z;
+    const dist = Math.hypot(dx, dz) || 1;
+    const nx = dx / dist;
+    const nz = dz / dist;
+    z.yaw = Math.atan2(-nx, -nz);
+
+    if (z.type === 'knight' || z.type === 'executioner') {
+      for (const door of this.physics.doors.values()) {
+        if (door.alive && !door.open && dist2D(z.x, z.z, door.baseX, door.baseZ) < 2.6 && z.attackCd <= 0) {
+          z.attackCd = cfg.attackCooldown;
+          const res = this.physics.damageDoor(door.id, cfg.doorDmg);
+          if (res) this.broadcastEvent({ kind: 'break', target: 'door', ...res });
+          return;
+        }
+      }
+    }
+
+    if (z.type === 'archer') {
+      if (dist <= cfg.attackRange && z.attackCd <= 0) {
+        z.attackCd = cfg.attackCooldown;
+        const id = `proj_${this.nextEntityId++}`;
+        this.projectiles.set(id, {
+          id, kind: 'bone_arrow', ownerId: z.id, fromZombie: true,
+          x: z.x, y: z.y + 0.7, z: z.z, vx: nx * 24, vy: 2.2, vz: nz * 24,
+          gravity: 9.8, damage: cfg.damage, ttl: 3.5
+        });
+        this.broadcastEvent({ kind: 'sound', sound: 'bow', x: z.x, y: z.y, z: z.z });
+      }
+      const moveSign = dist > cfg.preferredDist ? 1 : dist < 9 ? -0.6 : 0;
+      rb.setLinvel({ x: nx * cfg.speed * moveSign, y: rb.linvel().y, z: nz * cfg.speed * moveSign }, true);
+      return;
+    }
+
+    if (z.type === 'monk') {
+      if (z.grabbingPlayerId) {
+        const gp = this.players.get(z.grabbingPlayerId);
+        if (!gp || gp.state === 'dead') {
+          z.grabbingPlayerId = null;
+        } else {
+          rb.setLinvel({ x: 0, y: rb.linvel().y, z: 0 }, true);
+          if (dist2D(z.x, z.z, gp.x, gp.z) < 2.3 && z.attackCd <= 0) {
+            z.attackCd = cfg.attackCooldown;
+            this._damagePlayer(gp, cfg.damage);
+          }
+          return;
+        }
+      } else if (dist <= cfg.grabRange && dist > 3.5 && z.specialCd <= 0 && !target.grabbedBy) {
+        z.specialCd = cfg.grabCooldown;
+        z.grabbingPlayerId = target.id;
+        target.grabbedBy = z.id;
+        this.broadcastEvent({ kind: 'sound', sound: 'monk', x: z.x, y: z.y, z: z.z });
+        return;
+      }
+    }
+
+    let speed = cfg.speed;
+    if (z.type === 'pitchfork' && dist < 8.5 && dist > 2.5 && z.specialCd <= 0) {
+      speed = cfg.lungeSpeed;
+      z.specialCd = cfg.lungeCooldown;
+    }
+
+    if (dist <= cfg.attackRange) {
+      rb.setLinvel({ x: 0, y: rb.linvel().y, z: 0 }, true);
+      if (z.attackCd <= 0) {
+        z.attackCd = cfg.attackCooldown;
+        const kb = cfg.knockback ? { x: nx * cfg.knockback, z: nz * cfg.knockback } : null;
+        this._damagePlayer(target, cfg.damage, kb);
+        this.broadcastEvent({ kind: 'sound', sound: 'zombie_attack', x: z.x, y: z.y, z: z.z, zombieType: z.type });
+      }
+    } else {
+      rb.setLinvel({ x: nx * speed, y: rb.linvel().y, z: nz * speed }, true);
+    }
+  }
+
+  _updateProjectiles(dt) {
+    for (const [id, pr] of this.projectiles.entries()) {
+      pr.ttl -= dt;
+      pr.vy -= pr.gravity * dt;
+      const nx = pr.x + pr.vx * dt;
+      const ny = pr.y + pr.vy * dt;
+      const nz = pr.z + pr.vz * dt;
+
+      let hit = ny <= 0.15;
+
+      if (!hit) {
+        if (pr.fromZombie) {
+          for (const p of this.players.values()) {
+            if (p.state !== 'dead' && dist3D(nx, ny, nz, p.x, p.y + 0.4, p.z) < 0.75) {
+              this._damagePlayer(p, pr.damage);
+              hit = true;
+              break;
+            }
+          }
+        } else {
+          for (const z of this.zombies.values()) {
+            if (dist3D(nx, ny, nz, z.x, z.y + 0.4, z.z) < z.radius + 0.45) {
+              const dmg = pr.isThrowable
+                ? pr.damage
+                : calcRangedDamage(pr.kind, pr.ownerCls, CONFIG.ZOMBIES[z.type].armor, ny > z.y + 0.55);
+              this._damageZombie(z, dmg, pr.ownerId);
+              if (pr.fire) z.burning = CONFIG.SURVIVAL.FIRE_DURATION;
+              if (pr.stun) z.stunned = Math.max(z.stunned, pr.stun);
+              hit = true;
+              break;
+            }
+          }
+        }
+      }
+
+      pr.x = nx; pr.y = ny; pr.z = nz;
+
+      if (hit || pr.ttl <= 0) {
+        if (pr.isThrowable || pr.fire) this._resolveAreaImpact(pr);
+        this.projectiles.delete(id);
+      }
+    }
+  }
+
+  _resolveAreaImpact(pr) {
+    if (pr.oil) {
+      const fid = `fire_${this.nextEntityId++}`;
+      this.fires.set(fid, { id: fid, x: pr.x, y: 0.08, z: pr.z, r: CONFIG.SURVIVAL.OIL_RADIUS, burning: false, ttl: 25.0 });
+      this.broadcastEvent({ kind: 'sound', sound: 'oil', x: pr.x, y: pr.y, z: pr.z });
+      return;
+    }
+
+    if (pr.fire) {
+      let ignitedOil = false;
+      for (const f of this.fires.values()) {
+        if (dist2D(pr.x, pr.z, f.x, f.z) <= f.r + 2.0) {
+          f.burning = true;
+          f.ttl = CONFIG.SURVIVAL.OIL_BURN_DURATION;
+          ignitedOil = true;
+        }
+      }
+      if (!ignitedOil) {
+        const fid = `fire_${this.nextEntityId++}`;
+        this.fires.set(fid, { id: fid, x: pr.x, y: 0.08, z: pr.z, r: 2.2, burning: true, ttl: 5.5 });
+      }
+      this.broadcastEvent({ kind: 'sound', sound: 'fire', x: pr.x, y: pr.y, z: pr.z });
+    }
+
+    if (pr.stun && pr.radius) {
+      for (const z of this.zombies.values()) {
+        if (dist2D(pr.x, pr.z, z.x, z.z) <= pr.radius + z.radius) {
+          z.stunned = Math.max(z.stunned, pr.stun);
+          this._damageZombie(z, pr.damage, pr.ownerId);
+        }
+      }
+    }
+  }
+
+  _updateFires(dt) {
+    for (const [id, f] of this.fires.entries()) {
+      f.ttl -= dt;
+      if (f.burning) {
+        for (const z of this.zombies.values()) {
+          if (dist2D(f.x, f.z, z.x, z.z) <= f.r) {
+            z.burning = Math.max(z.burning, 2.0);
+            this._damageZombie(z, CONFIG.SURVIVAL.FIRE_DPS * dt, null);
+          }
+        }
+      }
+      if (f.ttl <= 0) this.fires.delete(id);
+    }
+  }
+
+  _updateInteractives(dt) {
+    for (const inter of this.interactives.values()) {
+      if (inter.kind === 'drawbridge' && inter.state === 'lowering') {
+        inter.progress = Math.min(1, inter.progress + dt * 0.14);
+        if (inter.progress >= 1) {
+          inter.state = 'lowered';
+          this.physics.lowerDrawbridge();
+          this.io.to(this.code).emit(MSG.CHAT_BROADCAST, { sender: 'СИСТЕМА', text: 'Мост опущен! Вперёд к замку!' });
+        }
+      }
+    }
+  }
+
+  _getHistoryAt(targetTime) {
+    if (this.history.length === 0) return null;
+    let closest = this.history[this.history.length - 1];
+    for (let i = this.history.length - 1; i >= 0; i--) {
+      if (this.history[i].t <= targetTime) { closest = this.history[i]; break; }
+    }
+    return closest.zombies;
+  }
+
+  _raySphere(o, d, c, r) {
+    const ox = o.x - c.x, oy = o.y - c.y, oz = o.z - c.z;
+    const b = ox * d.x + oy * d.y + oz * d.z;
+    const cc = ox * ox + oy * oy + oz * oz - r * r;
+    const disc = b * b - cc;
+    if (disc < 0) return null;
+    const t = -b - Math.sqrt(disc);
+    return t >= 0 ? t : null;
+  }
+
+  getSegmentAtZ(z) {
+    for (const seg of this.map.segments) {
+      if (z <= seg.safeEndZ) return seg.index;
+    }
+    return this.map.segments.length - 1;
+  }
+
+  _broadcastSnapshot() {
+    const snap = {
+      t: this.serverTime,
+      phase: this.phase,
+      checkpoint: this.checkpointSegment,
+      evacActive: this.evacActive,
+      evacTimer: Math.ceil(this.evacTimer),
+      directorState: this.director.state,
+      players: [...this.players.values()].map((p) => ({
+        id: p.id, name: p.name, cls: p.cls, isBot: p.isBot,
+        x: +p.x.toFixed(2), y: +p.y.toFixed(2), z: +p.z.toFixed(2), yaw: +p.yaw.toFixed(2),
+        hp: Math.ceil(p.hp), maxHp: p.maxHp, stam: Math.round(p.stamina),
+        state: p.state, reviveProg: +p.reviveProg.toFixed(2),
+        melee: p.melee, ranged: p.ranged, ammo: p.ammo, cons: p.cons,
+        ackSeq: p.ackSeq, blocking: p.blocking, rolling: p.rolling, grabbedBy: p.grabbedBy
+      })),
+      zombies: [...this.zombies.values()].map((z) => ({
+        id: z.id, type: z.type, x: +z.x.toFixed(2), y: +z.y.toFixed(2), z: +z.z.toFixed(2),
+        yaw: +z.yaw.toFixed(2), hp: Math.ceil(z.hp), maxHp: z.maxHp,
+        burning: z.burning > 0, stunned: z.stunned > 0, grabbing: z.grabbingPlayerId
+      })),
+      doors: [...this.physics.doors.values()].map((d) => ({
+        id: d.id, hp: Math.ceil(d.hp), maxHp: d.maxHp, stage: d.stage,
+        angle: +d.angle.toFixed(2), alive: d.alive
+      })),
+      props: [...this.physics.props.values()].map((pr) => {
+        if (!pr.alive) return { id: pr.id, alive: false };
+        const pos = pr.body.translation();
+        const rot = pr.body.rotation();
+        return {
+          id: pr.id, kind: pr.kind, alive: true,
+          x: +pos.x.toFixed(2), y: +pos.y.toFixed(2), z: +pos.z.toFixed(2),
+          qx: +rot.x.toFixed(2), qy: +rot.y.toFixed(2), qz: +rot.z.toFixed(2), qw: +rot.w.toFixed(2)
+        };
+      }),
+      projectiles: [...this.projectiles.values()].map((pr) => ({
+        id: pr.id, kind: pr.kind, x: +pr.x.toFixed(2), y: +pr.y.toFixed(2), z: +pr.z.toFixed(2)
+      })),
+      fires: [...this.fires.values()].map((f) => ({
+        id: f.id, x: +f.x.toFixed(2), y: f.y, z: +f.z.toFixed(2), r: f.r, burning: f.burning
+      })),
+      interactives: [...this.interactives.values()].map((i) => ({
+        id: i.id, kind: i.kind, state: i.state, progress: +i.progress.toFixed(2)
+      }))
+    };
+    this.io.to(this.code).emit(MSG.SNAPSHOT, snap);
+  }
+
+  broadcastRoomState() {
+    this.io.to(this.code).emit(MSG.ROOM_STATE, {
+      code: this.code, phase: this.phase, hostId: this.hostId,
+      players: [...this.players.values()].map((p) => ({
+        id: p.id, name: p.name, cls: p.cls, ready: p.ready, isBot: p.isBot
+      }))
+    });
+  }
+
+  broadcastEvent(ev) {
+    this.io.to(this.code).emit(MSG.EVENT, ev);
+  }
+
+  destroy() {
+    if (this.simInterval) clearInterval(this.simInterval);
+    if (this.physics) this.physics.dispose();
+  }
+}

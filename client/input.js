@@ -1,0 +1,126 @@
+export class InputManager {
+  constructor(canvas, onAction) {
+    this.canvas = canvas;
+    this.onAction = onAction;
+    this.keys = new Set();
+    this.yaw = Math.PI;
+    this.pitch = -0.18;
+    this.pointerLocked = false;
+    this.blockHeld = false;
+    this.rollQueued = false;
+    this.jumpQueued = false;
+    this.joyVec = { x: 0, y: 0 };
+    this.isTouch = 'ontouchstart' in window || navigator.maxTouchPoints > 0;
+
+    this._bindDesktop();
+    if (this.isTouch) this._bindMobile();
+  }
+
+  _bindDesktop() {
+    this.canvas.addEventListener('click', () => {
+      if (!this.isTouch && document.pointerLockElement !== this.canvas) {
+        this.canvas.requestPointerLock?.();
+      }
+    });
+    document.addEventListener('pointerlockchange', () => {
+      this.pointerLocked = document.pointerLockElement === this.canvas;
+    });
+    document.addEventListener('mousemove', (e) => {
+      if (!this.pointerLocked) return;
+      this.yaw -= e.movementX * 0.0024;
+      this.pitch = Math.max(-0.95, Math.min(0.65, this.pitch - e.movementY * 0.0022));
+    });
+    window.addEventListener('keydown', (e) => {
+      if (document.activeElement?.tagName === 'INPUT') return;
+      this.keys.add(e.code);
+      if (e.code === 'Space') this.jumpQueued = true;
+      if (e.code === 'ControlLeft' || e.code === 'KeyC') this.rollQueued = true;
+      if (e.code === 'KeyF') this.onAction('ranged');
+      if (e.code === 'KeyE') this.onAction('interact');
+      if (e.code === 'Digit1') this.onAction('throw', 1);
+      if (e.code === 'Digit2') this.onAction('throw', 2);
+      if (e.code === 'Digit3') this.onAction('throw', 3);
+      if (e.code === 'Digit4') this.onAction('medkit');
+    });
+    window.addEventListener('keyup', (e) => this.keys.delete(e.code));
+    window.addEventListener('mousedown', (e) => {
+      if (!this.pointerLocked) return;
+      if (e.button === 0) this.onAction('melee');
+      if (e.button === 2) this.blockHeld = true;
+    });
+    window.addEventListener('mouseup', (e) => {
+      if (e.button === 2) this.blockHeld = false;
+    });
+    window.addEventListener('contextmenu', (e) => e.preventDefault());
+  }
+
+  _bindMobile() {
+    document.getElementById('mobile-controls').classList.remove('hidden');
+    const zone = document.getElementById('joy-zone');
+    const knob = document.getElementById('joy-knob');
+    let touchId = null;
+    let lookTouchId = null;
+    let lastLookX = 0, lastLookY = 0;
+
+    zone.addEventListener('touchstart', (e) => {
+      touchId = e.changedTouches[0].identifier;
+    });
+    zone.addEventListener('touchmove', (e) => {
+      for (const t of e.changedTouches) {
+        if (t.identifier !== touchId) continue;
+        const rect = zone.getBoundingClientRect();
+        const dx = (t.clientX - (rect.left + rect.width / 2)) / 42;
+        const dy = (t.clientY - (rect.top + rect.height / 2)) / 42;
+        const mag = Math.min(1, Math.hypot(dx, dy));
+        const ang = Math.atan2(dy, dx);
+        this.joyVec.x = Math.cos(ang) * mag;
+        this.joyVec.y = -Math.sin(ang) * mag;
+        knob.style.transform = `translate(${this.joyVec.x * 34}px, ${-this.joyVec.y * 34}px)`;
+      }
+    });
+    zone.addEventListener('touchend', () => {
+      touchId = null;
+      this.joyVec.x = 0;
+      this.joyVec.y = 0;
+      knob.style.transform = 'translate(0, 0)';
+    });
+
+    this.canvas.addEventListener('touchstart', (e) => {
+      const t = e.changedTouches[0];
+      lookTouchId = t.identifier;
+      lastLookX = t.clientX;
+      lastLookY = t.clientY;
+    });
+    this.canvas.addEventListener('touchmove', (e) => {
+      for (const t of e.changedTouches) {
+        if (t.identifier !== lookTouchId) continue;
+        this.yaw -= (t.clientX - lastLookX) * 0.006;
+        this.pitch = Math.max(-0.8, Math.min(0.5, this.pitch - (t.clientY - lastLookY) * 0.005));
+        lastLookX = t.clientX;
+        lastLookY = t.clientY;
+      }
+    });
+
+    document.getElementById('m-melee').addEventListener('touchstart', () => this.onAction('melee'));
+    document.getElementById('m-ranged').addEventListener('touchstart', () => this.onAction('ranged'));
+    document.getElementById('m-roll').addEventListener('touchstart', () => { this.rollQueued = true; });
+    document.getElementById('m-interact').addEventListener('touchstart', () => this.onAction('interact'));
+  }
+
+  sample() {
+    let mx = (this.keys.has('KeyD') ? 1 : 0) - (this.keys.has('KeyA') ? 1 : 0);
+    let mz = (this.keys.has('KeyW') ? 1 : 0) - (this.keys.has('KeyS') ? 1 : 0);
+    if (this.isTouch && (Math.abs(this.joyVec.x) > 0.05 || Math.abs(this.joyVec.y) > 0.05)) {
+      mx = this.joyVec.x;
+      mz = this.joyVec.y;
+    }
+    const out = {
+      moveX: mx, moveZ: mz, yaw: this.yaw, pitch: this.pitch,
+      jump: this.jumpQueued, sprint: this.keys.has('ShiftLeft'),
+      roll: this.rollQueued, block: this.blockHeld, interact: this.keys.has('KeyE')
+    };
+    this.jumpQueued = false;
+    this.rollQueued = false;
+    return out;
+  }
+}

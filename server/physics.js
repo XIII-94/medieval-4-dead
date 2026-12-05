@@ -1,0 +1,201 @@
+import RAPIER from '@dimforge/rapier3d-compat';
+import { CONFIG } from '../shared/config.js';
+
+let rapierInitialized = false;
+
+export async function initRapier() {
+  if (!rapierInitialized) {
+    await RAPIER.init();
+    rapierInitialized = true;
+  }
+}
+
+export class PhysicsWorld {
+  constructor(mapData) {
+    this.world = new RAPIER.World({ x: 0, y: CONFIG.PHYSICS.GRAVITY, z: 0 });
+    this.mapData = mapData;
+    this.bodies = new Map();
+    this.colliders = new Map();
+    this.colliderToEntity = new Map();
+    this.doors = new Map();
+    this.props = new Map();
+    this.drawbridgeCollider = null;
+    this.safeGateColliders = new Map();
+
+    this._buildStaticWorld();
+  }
+
+  _buildStaticWorld() {
+    const floorBody = this.world.createRigidBody(RAPIER.RigidBodyDesc.fixed().setTranslation(0, -0.5, this.mapData.totalLength / 2));
+    this.world.createCollider(RAPIER.ColliderDesc.cuboid(40, 0.5, this.mapData.totalLength / 2 + 20), floorBody);
+
+    for (const w of this.mapData.walls) {
+      const rb = this.world.createRigidBody(RAPIER.RigidBodyDesc.fixed().setTranslation(w.x, w.y, w.z));
+      const col = this.world.createCollider(RAPIER.ColliderDesc.cuboid(w.sx / 2, w.sy / 2, w.sz / 2), rb);
+      this.colliderToEntity.set(col.handle, { type: 'wall', id: w.id });
+    }
+
+    for (const d of this.mapData.doors) {
+      const rb = this.world.createRigidBody(RAPIER.RigidBodyDesc.kinematicPositionBased().setTranslation(d.x, d.y, d.z));
+      const col = this.world.createCollider(RAPIER.ColliderDesc.cuboid(d.sx / 2, d.sy / 2, d.sz / 2), rb);
+      this.colliderToEntity.set(col.handle, { type: 'door', id: d.id });
+      this.doors.set(d.id, {
+        id: d.id, body: rb, collider: col,
+        baseX: d.x, baseY: d.y, baseZ: d.z, sx: d.sx, sy: d.sy, sz: d.sz,
+        hp: d.hp, maxHp: d.maxHp, stage: 0, angle: 0, targetAngle: 0, open: false, alive: true
+      });
+    }
+
+    for (const p of this.mapData.props) {
+      const cfg = CONFIG.DESTRUCTIBLES[p.kind];
+      const desc = cfg.mass > 0
+        ? RAPIER.RigidBodyDesc.dynamic().setTranslation(p.x, p.y, p.z).setLinearDamping(1.8).setAngularDamping(2.0)
+        : RAPIER.RigidBodyDesc.fixed().setTranslation(p.x, p.y, p.z);
+      const rb = this.world.createRigidBody(desc);
+      const colDesc = p.kind === 'barrel'
+        ? RAPIER.ColliderDesc.cylinder(p.sy / 2, p.sx / 2).setMass(cfg.mass)
+        : RAPIER.ColliderDesc.cuboid(p.sx / 2, p.sy / 2, p.sz / 2).setMass(cfg.mass || 1);
+      const col = this.world.createCollider(colDesc, rb);
+      this.colliderToEntity.set(col.handle, { type: 'prop', id: p.id });
+      this.props.set(p.id, {
+        id: p.id, kind: p.kind, body: rb, collider: col,
+        hp: p.hp, maxHp: p.hp, alive: true, sx: p.sx, sy: p.sy, sz: p.sz
+      });
+    }
+
+    for (const inter of this.mapData.interactives) {
+      if (inter.kind === 'drawbridge') {
+        const rb = this.world.createRigidBody(RAPIER.RigidBodyDesc.fixed().setTranslation(inter.x, 2.5, inter.z));
+        const col = this.world.createCollider(RAPIER.ColliderDesc.cuboid(inter.sx / 2, 2.5, inter.sz / 2), rb);
+        this.drawbridgeCollider = { id: inter.id, body: rb, collider: col, active: true };
+      } else if (inter.kind === 'safe_room_gate') {
+        const rb = this.world.createRigidBody(RAPIER.RigidBodyDesc.fixed().setTranslation(inter.x, inter.y, inter.exitZ));
+        const col = this.world.createCollider(RAPIER.ColliderDesc.cuboid(inter.sx / 2, inter.sy / 2, inter.sz / 2), rb);
+        this.safeGateColliders.set(inter.id, { body: rb, collider: col, active: true });
+      }
+    }
+  }
+
+  createCharacterBody(id, type, x, y, z, radius, halfHeight) {
+    const rb = this.world.createRigidBody(
+      RAPIER.RigidBodyDesc.dynamic().setTranslation(x, y, z).lockRotations().setLinearDamping(4.0)
+    );
+    const col = this.world.createCollider(
+      RAPIER.ColliderDesc.capsule(halfHeight, radius).setFriction(0.1).setRestitution(0.0), rb
+    );
+    this.bodies.set(id, rb);
+    this.colliders.set(id, col);
+    this.colliderToEntity.set(col.handle, { type, id });
+    return rb;
+  }
+
+  removeBody(id) {
+    const col = this.colliders.get(id);
+    if (col) this.colliderToEntity.delete(col.handle);
+    const rb = this.bodies.get(id);
+    if (rb) this.world.removeRigidBody(rb);
+    this.bodies.delete(id);
+    this.colliders.delete(id);
+  }
+
+  damageDoor(doorId, dmg) {
+    const d = this.doors.get(doorId);
+    if (!d || !d.alive) return null;
+    d.hp = Math.max(0, d.hp - dmg);
+    const stages = CONFIG.DESTRUCTIBLES.door.stages;
+    if (d.hp <= 0) {
+      d.stage = 3;
+      d.alive = false;
+      this.colliderToEntity.delete(d.collider.handle);
+      this.world.removeRigidBody(d.body);
+      return { broken: true, stage: 3, x: d.baseX, y: d.baseY, z: d.baseZ };
+    }
+    const newStage = d.hp <= stages[2] ? 2 : d.hp <= stages[1] ? 1 : 0;
+    const changed = newStage !== d.stage;
+    d.stage = newStage;
+    return { broken: false, stage: d.stage, changed, x: d.baseX, y: d.baseY, z: d.baseZ };
+  }
+
+  toggleDoor(doorId) {
+    const d = this.doors.get(doorId);
+    if (!d || !d.alive) return false;
+    d.open = !d.open;
+    d.targetAngle = d.open ? Math.PI * 0.48 : 0;
+    return true;
+  }
+
+  damageProp(propId, dmg, impulseVec = null) {
+    const p = this.props.get(propId);
+    if (!p || !p.alive) return null;
+    p.hp = Math.max(0, p.hp - dmg);
+    if (impulseVec && p.body.isDynamic()) {
+      p.body.applyImpulse(impulseVec, true);
+    }
+    const pos = p.body.translation();
+    if (p.hp <= 0) {
+      p.alive = false;
+      this.colliderToEntity.delete(p.collider.handle);
+      this.world.removeRigidBody(p.body);
+      return { broken: true, kind: p.kind, x: pos.x, y: pos.y, z: pos.z };
+    }
+    return { broken: false, kind: p.kind, x: pos.x, y: pos.y, z: pos.z };
+  }
+
+  lowerDrawbridge() {
+    if (this.drawbridgeCollider && this.drawbridgeCollider.active) {
+      this.world.removeRigidBody(this.drawbridgeCollider.body);
+      this.drawbridgeCollider.active = false;
+    }
+  }
+
+  openSafeRoomExit(interId) {
+    const gate = this.safeGateColliders.get(interId);
+    if (gate && gate.active) {
+      this.world.removeRigidBody(gate.body);
+      gate.active = false;
+    }
+  }
+
+  step(dt) {
+    for (const d of this.doors.values()) {
+      if (!d.alive) continue;
+      if (Math.abs(d.angle - d.targetAngle) > 0.01) {
+        d.angle += (d.targetAngle - d.angle) * Math.min(1, dt * 8);
+        const half = d.sx / 2;
+        const hingeX = d.baseX - half;
+        const nx = hingeX + Math.cos(d.angle) * half;
+        const nz = d.baseZ + Math.sin(d.angle) * half;
+        d.body.setNextKinematicTranslation({ x: nx, y: d.baseY, z: nz });
+        const halfA = -d.angle / 2;
+        d.body.setNextKinematicRotation({ x: 0, y: Math.sin(halfA), z: 0, w: Math.cos(halfA) });
+      }
+    }
+    this.world.timestep = dt;
+    this.world.step();
+  }
+
+  raycastStatic(origin, dir, maxDist) {
+    const ray = new RAPIER.Ray(origin, dir);
+    const hit = this.world.castRay(ray, maxDist, true);
+    if (!hit) return null;
+    const meta = this.colliderToEntity.get(hit.collider.handle) || { type: 'world', id: null };
+    return {
+      toi: hit.toi,
+      x: origin.x + dir.x * hit.toi,
+      y: origin.y + dir.y * hit.toi,
+      z: origin.z + dir.z * hit.toi,
+      meta
+    };
+  }
+
+  isGrounded(body, halfHeight, radius) {
+    const pos = body.translation();
+    const ray = new RAPIER.Ray({ x: pos.x, y: pos.y - halfHeight, z: pos.z }, { x: 0, y: -1, z: 0 });
+    const hit = this.world.castRay(ray, radius + 0.18, true, undefined, undefined, undefined, body);
+    return !!hit;
+  }
+
+  dispose() {
+    this.world.free();
+  }
+}

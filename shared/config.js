@@ -1,0 +1,185 @@
+export const CONFIG = {
+  NET: {
+    SIM_HZ: 60,
+    SNAPSHOT_HZ: 20,
+    INTERP_DELAY_MS: 100,
+    LAG_COMP_MAX_MS: 200,
+    HISTORY_BUFFER_MS: 300,
+    MAX_PLAYERS: 4
+  },
+  PHYSICS: {
+    GRAVITY: -22.0,
+    PLAYER_RADIUS: 0.42,
+    PLAYER_HALF_HEIGHT: 0.65,
+    PLAYER_SPEED: 6.4,
+    PLAYER_SPRINT_MULT: 1.35,
+    PLAYER_CROUCH_MULT: 0.55,
+    JUMP_SPEED: 8.2,
+    COYOTE_TIME: 0.14,
+    JUMP_BUFFER: 0.14,
+    ROLL_SPEED: 12.5,
+    ROLL_DURATION: 0.36,
+    ROLL_COOLDOWN: 1.1,
+    ROLL_STAMINA: 26,
+    ROLL_IFRAMES: 0.28,
+    MAX_STAMINA: 100,
+    STAMINA_REGEN: 20,
+    BLOCK_STAMINA_DRAIN: 18,
+    BLOCK_DAMAGE_REDUCTION: 0.75
+  },
+  MAP: {
+    SEGMENT_LENGTH: 110,
+    CORRIDOR_HALF_WIDTH: 14,
+    SAFE_ROOM_LENGTH: 14,
+    SEGMENTS: ['village', 'forest', 'bridge', 'castle_port'],
+    EVAC_HOLD_SECONDS: 35
+  },
+  SURVIVAL: {
+    BASE_HP: 100,
+    DOWNED_HP: 100,
+    DOWNED_BLEED_PER_SEC: 3.4,
+    REVIVE_TIME: 3.0,
+    REVIVE_RANGE: 2.8,
+    REVIVE_HP: 40,
+    CHECKPOINT_HEAL_RATIO: 0.65,
+    MEDKIT_HEAL: 65,
+    FIRE_DPS: 16,
+    FIRE_DURATION: 5.0,
+    OIL_RADIUS: 3.6,
+    OIL_BURN_DURATION: 10.0,
+    STUN_DURATION: 2.5
+  },
+  DIRECTOR: {
+    TICK_SEC: 1.0,
+    HORDE_MIN_INTERVAL: 60,
+    HORDE_MAX_INTERVAL: 110,
+    NOISE_HORDE_THRESHOLD: 100,
+    NOISE_DECAY_PER_SEC: 4.5,
+    MAX_ACTIVE_ZOMBIES: 34,
+    HORDE_SIZE_BASE: 10,
+    AMBIENT_CAP: 12,
+    SPAWN_MIN_DIST: 18,
+    SPAWN_MAX_DIST: 38
+  },
+  CLASSES: {
+    swordsman: {
+      name: 'Мечник',
+      maxHpBonus: 15,
+      meleeDmgMult: 1.15,
+      meleeRangeMult: 1.0,
+      rangedReloadMult: 1.0,
+      armorPenBonus: 0.0,
+      staminaRegenMult: 1.0,
+      startMelee: 'sword',
+      startRanged: 'throwing_axe',
+      startConsumables: { torch: 2, oil_pot: 1, stone: 2, medkit: 1 },
+      hasShield: true,
+      color: 0x3b6ea5
+    },
+    spearman: {
+      name: 'Копейщик',
+      maxHpBonus: 5,
+      meleeDmgMult: 1.05,
+      meleeRangeMult: 1.2,
+      rangedReloadMult: 1.0,
+      armorPenBonus: 0.1,
+      staminaRegenMult: 1.2,
+      startMelee: 'spear',
+      startRanged: 'sling',
+      startConsumables: { torch: 1, oil_pot: 1, stone: 3, medkit: 1 },
+      hasShield: true,
+      color: 0x3f8f5c
+    },
+    archer: {
+      name: 'Лучник',
+      maxHpBonus: 0,
+      meleeDmgMult: 0.95,
+      meleeRangeMult: 1.0,
+      rangedReloadMult: 0.8,
+      armorPenBonus: 0.05,
+      staminaRegenMult: 1.1,
+      startMelee: 'axe',
+      startRanged: 'bow',
+      startConsumables: { torch: 2, oil_pot: 2, stone: 1, medkit: 1 },
+      hasShield: false,
+      color: 0x9c7b38
+    },
+    crossbowman: {
+      name: 'Арбалетчик',
+      maxHpBonus: 10,
+      meleeDmgMult: 1.0,
+      meleeRangeMult: 1.0,
+      rangedReloadMult: 0.9,
+      armorPenBonus: 0.25,
+      staminaRegenMult: 1.0,
+      startMelee: 'mace',
+      startRanged: 'crossbow',
+      startConsumables: { torch: 1, oil_pot: 1, stone: 2, medkit: 2 },
+      hasShield: false,
+      color: 0x8f3f4a
+    }
+  },
+  MELEE_WEAPONS: {
+    sword: { name: 'Меч', damage: 34, cooldown: 0.42, range: 2.5, arc: 1.35, stamina: 12, armorPen: 0.15, knockback: 3.0, noise: 6 },
+    axe: { name: 'Топор', damage: 46, cooldown: 0.62, range: 2.4, arc: 1.25, stamina: 18, armorPen: 0.25, knockback: 4.5, noise: 9 },
+    mace: { name: 'Булава', damage: 42, cooldown: 0.58, range: 2.3, arc: 1.15, stamina: 16, armorPen: 0.55, knockback: 6.0, noise: 10 },
+    spear: { name: 'Копьё', damage: 32, cooldown: 0.46, range: 3.6, arc: 0.65, stamina: 13, armorPen: 0.35, knockback: 4.0, noise: 6 }
+  },
+  RANGED_WEAPONS: {
+    bow: { name: 'Лук', damage: 44, cooldown: 0.65, reloadTime: 1.1, magSize: 1, ammoMax: 32, spread: 0.015, speed: 38, gravity: 9.8, hitscan: false, armorPen: 0.2, noise: 8, fire: false },
+    crossbow: { name: 'Арбалет', damage: 72, cooldown: 1.15, reloadTime: 1.4, magSize: 1, ammoMax: 24, spread: 0.006, speed: 90, gravity: 0, hitscan: true, armorPen: 0.45, noise: 22, fire: false },
+    sling: { name: 'Праща', damage: 28, cooldown: 0.48, reloadTime: 0.8, magSize: 1, ammoMax: 45, spread: 0.03, speed: 30, gravity: 13.5, hitscan: false, armorPen: 0.1, noise: 7, fire: false, stun: 0.6 },
+    throwing_axe: { name: 'Метат. топорик', damage: 52, cooldown: 0.58, reloadTime: 1.0, magSize: 1, ammoMax: 16, spread: 0.02, speed: 26, gravity: 15.0, hitscan: false, armorPen: 0.3, noise: 9, fire: false },
+    fire_arrow: { name: 'Огненная стрела', damage: 40, cooldown: 0.78, reloadTime: 1.2, magSize: 1, ammoMax: 14, spread: 0.018, speed: 34, gravity: 10.5, hitscan: false, armorPen: 0.2, noise: 14, fire: true }
+  },
+  THROWABLES: {
+    torch: { name: 'Факел', speed: 18, gravity: 15, radius: 2.6, damage: 22, fire: true, noise: 14 },
+    oil_pot: { name: 'Горшок с маслом', speed: 17, gravity: 16, radius: 3.6, damage: 10, oil: true, noise: 20 },
+    stone: { name: 'Камень', speed: 24, gravity: 14, radius: 1.8, damage: 18, stun: 2.5, noise: 12 },
+    medkit: { name: 'Аптечка', heal: 65 }
+  },
+  ZOMBIES: {
+    peasant: {
+      name: 'Крестьянин', hp: 60, speed: 3.6, damage: 11, attackRange: 1.7, attackCooldown: 1.1,
+      armor: 0.0, radius: 0.42, height: 1.7, doorDmg: 8, score: 10, color: 0x6c7a59, weight: 45
+    },
+    pitchfork: {
+      name: 'Крестьянин с вилами', hp: 75, speed: 4.5, lungeSpeed: 10.5, lungeCooldown: 4.5,
+      damage: 16, attackRange: 2.3, attackCooldown: 1.0, armor: 0.05, radius: 0.42, height: 1.75,
+      doorDmg: 12, score: 18, color: 0x8b6b43, weight: 22
+    },
+    knight: {
+      name: 'Рыцарь', hp: 220, speed: 3.1, chargeSpeed: 8.5, damage: 24, attackRange: 2.0,
+      attackCooldown: 1.35, armor: 0.55, radius: 0.52, height: 1.95, doorDmg: 55, score: 45,
+      color: 0x5c6470, weight: 12
+    },
+    archer: {
+      name: 'Лучник-скелет', hp: 70, speed: 3.3, damage: 14, attackRange: 22.0, preferredDist: 16.0,
+      attackCooldown: 2.4, armor: 0.1, radius: 0.4, height: 1.75, doorDmg: 6, score: 25,
+      color: 0xcbc6b5, weight: 12
+    },
+    monk: {
+      name: 'Монах-фанатик', hp: 110, speed: 3.7, damage: 9, grabRange: 14.0, grabCooldown: 7.0,
+      grabBreakDmg: 35, dragSpeed: 4.2, attackRange: 1.8, attackCooldown: 1.2, armor: 0.05,
+      radius: 0.44, height: 1.8, doorDmg: 8, score: 40, color: 0x5c2c38, weight: 6
+    },
+    executioner: {
+      name: 'Палач', hp: 650, speed: 3.4, damage: 38, attackRange: 2.8, attackCooldown: 1.65,
+      armor: 0.35, radius: 0.78, height: 2.55, doorDmg: 120, knockback: 11.0, score: 150,
+      color: 0x3b1f1f, weight: 3
+    }
+  },
+  DESTRUCTIBLES: {
+    door: { hp: 120, stages: [120, 75, 30] },
+    barrel: { hp: 35, mass: 18, explosive: false },
+    crate: { hp: 45, mass: 24 },
+    fence: { hp: 55, mass: 0 }
+  },
+  GRAPHICS: {
+    MAX_DPR: 2,
+    MAX_ACTIVE_TORCH_LIGHTS: 8,
+    AUTO_DOWNGRADE_FPS: 38,
+    BLOOD_DECAL_POOL: 180,
+    PARTICLE_POOL: 420
+  }
+};

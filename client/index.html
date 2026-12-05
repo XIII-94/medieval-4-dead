@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Medieval 4 Dead — Co-op Survival</title>
+  <link rel="stylesheet" href="/styles.css" />
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "https://unpkg.com/three@0.164.1/build/three.module.js",
+      "three/addons/": "https://unpkg.com/three@0.164.1/examples/jsm/",
+      "@dimforge/rapier3d-compat": "https://cdn.jsdelivr.net/npm/@dimforge/rapier3d-compat@0.12.0/+esm"
+    }
+  }
+  </script>
+</head>
+<body>
+  <canvas id="game-canvas"></canvas>
+
+  <div id="fallback-screen" class="overlay hidden">
+    <div class="panel">
+      <h1>Ошибка инициализации графики / WASM</h1>
+      <p id="fallback-reason">Ваш браузер не поддерживает WebGL2 или WebAssembly.</p>
+    </div>
+  </div>
+
+  <div id="lobby-screen" class="overlay">
+    <div class="panel lobby-panel">
+      <h1 class="title">MEDIEVAL 4 DEAD</h1>
+      <p class="subtitle">Кооперативное выживание · 1–4 игрока · Деревня → Лес → Мост → Порт</p>
+
+      <div id="join-section">
+        <input id="player-name" type="text" maxlength="16" placeholder="Ваше имя (например, Рыцарь)" />
+        <div class="row">
+          <button id="btn-create" class="btn primary">Создать комнату</button>
+          <input id="room-code-input" type="text" maxlength="4" placeholder="КОД" />
+          <button id="btn-join" class="btn">Войти</button>
+        </div>
+        <p id="lobby-error" class="error-text"></p>
+      </div>
+
+      <div id="room-section" class="hidden">
+        <div class="room-header">
+          <span>Комната: <strong id="room-code-display">----</strong></span>
+          <button id="btn-invite" class="btn small">Пригласить (URL)</button>
+        </div>
+
+        <div class="class-picker">
+          <button class="cls-btn" data-cls="swordsman">Мечник<small>+15% ближн. бой · Щит</small></button>
+          <button class="cls-btn" data-cls="spearman">Копейщик<small>+20% дальн. · Стамина</small></button>
+          <button class="cls-btn" data-cls="archer">Лучник<small>+20% перезарядка</small></button>
+          <button class="cls-btn" data-cls="crossbowman">Арбалетчик<small>+25% пробитие брони</small></button>
+        </div>
+
+        <ul id="lobby-players"></ul>
+
+        <div class="row">
+          <button id="btn-ready" class="btn">Готов</button>
+          <button id="btn-start" class="btn primary hidden">Начать поход</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="hud" class="hidden">
+    <div id="top-bar">
+      <div id="objective-box">Цель: доберитесь до корабля в порту</div>
+      <div id="stats-box">
+        <span id="ping-display">0 мс</span> · <span id="fps-display">60 FPS</span>
+      </div>
+    </div>
+
+    <div id="banner-alert" class="hidden"></div>
+    <div id="team-panel"></div>
+    <canvas id="minimap" width="150" height="150"></canvas>
+    <div id="crosshair">+</div>
+    <div id="interact-hint" class="hidden">[E] Взаимодействовать / Поднять союзника</div>
+
+    <div id="chat-box">
+      <div id="chat-log"></div>
+      <input id="chat-input" type="text" placeholder="Enter — чат..." maxlength="140" />
+    </div>
+
+    <div id="bottom-hud">
+      <div class="bars">
+        <div class="bar hp"><div id="hp-fill"></div><span id="hp-text">100/100</span></div>
+        <div class="bar stam"><div id="stam-fill"></div></div>
+      </div>
+      <div id="slots">
+        <div class="slot active" data-slot="melee"><b>ЛКМ</b><span id="slot-melee">Меч</span></div>
+        <div class="slot" data-slot="ranged"><b>F / ПКМ</b><span id="slot-ranged">Лук (32)</span></div>
+        <div class="slot" data-slot="1"><b>1</b><span id="slot-1">Факел (2)</span></div>
+        <div class="slot" data-slot="2"><b>2</b><span id="slot-2">Масло (1)</span></div>
+        <div class="slot" data-slot="3"><b>3</b><span id="slot-3">Камень (2)</span></div>
+        <div class="slot" data-slot="4"><b>4</b><span id="slot-4">Аптечка (1)</span></div>
+      </div>
+    </div>
+
+    <div id="mobile-controls" class="hidden">
+      <div id="joy-zone"><div id="joy-knob"></div></div>
+      <div id="mobile-actions">
+        <button id="m-melee">УДАР</button>
+        <button id="m-ranged">ВЫСТРЕЛ</button>
+        <button id="m-roll">ПЕРЕКАТ</button>
+        <button id="m-interact">E</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="end-screen" class="overlay hidden">
+    <div class="panel">
+      <h1 id="end-title">ПОБЕДА</h1>
+      <p id="end-desc"></p>
+      <button id="btn-restart" class="btn primary">Начать заново</button>
+    </div>
+  </div>
+
+  <script type="module" src="/main.js"></script>
+</body>
+</html>
