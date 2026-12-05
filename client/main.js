@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { SSAOPass } from 'three/addons/postprocessing/SSAOPass.js';
 import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 import RAPIER from '@dimforge/rapier3d-compat';
 import { CONFIG } from '/shared/config.js';
@@ -10,8 +11,14 @@ import { createMaterialLibrary } from './textures.js';
 import {
   createPlayerMesh,
   updatePlayerWeapon,
+  triggerMeleeSwing,
+  triggerFlinch,
   createZombieMesh,
   animateCharacter,
+  createProjectileMesh,
+  createFirstPersonRig,
+  updateFirstPersonRig,
+  ZombieCorpseManager,
   createDoorMesh,
   createShipMesh,
   BloodDecalPool
@@ -20,26 +27,136 @@ import { ParticleSystem } from './particles.js';
 import { NetClient } from './net.js';
 import { InputManager } from './input.js';
 
-const VignetteChromaticShader = {
-  uniforms: { tDiffuse: { value: null }, damage: { value: 0.0 } },
-  vertexShader: `varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0); }`,
+// WHY: Пресеты качества с fallback, чтобы main.js работал сразу до обновления shared/config.js
+const QUALITY_PRESETS = CONFIG.GRAPHICS.PRESETS || {
+  LOW:    { dpr: 1.0, shadows: false, shadowSize: 512,  ssao: false, bloom: false, dof: false, grain: 0.0,  godRays: 0.0 },
+  MEDIUM: { dpr: 1.25, shadows: true, shadowSize: 1024, ssao: false, bloom: true,  dof: false, grain: 0.02, godRays: 0.12 },
+  HIGH:   { dpr: 1.5, shadows: true,  shadowSize: 1024, ssao: true,  bloom: true,  dof: true,  grain: 0.03, godRays: 0.2 },
+  ULTRA:  { dpr: 2.0, shadows: true,  shadowSize: 2048, ssao: true,  bloom: true,  dof: true,  grain: 0.035, godRays: 0.28 }
+};
+const PRESET_ORDER = ['ULTRA', 'HIGH', 'MEDIUM', 'LOW'];
+
+// WHY: Объединяем God-Rays bleed, легкий DoF прицеливания, film grain, виньетку и heartbeat-эффект урона в один ShaderPass ради экономии fillrate
+const MedievalPostShader = {
+  uniforms: {
+    tDiffuse: { value: null },
+    uTime: { value: 0.0 },
+    uDamage: { value: 0.0 },
+    uLowHp: { value: 0.0 },
+    uDof: { value: 0.0 },
+    uGrain: { value: 0.03 },
+    uGodRays: { value: 0.2 },
+    uMoonScreen: { value: new THREE.Vector2(0.5, 0.78) }
+  },
+  vertexShader: `
+    varying vec2 vUv;
+    void main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }
+  `,
   fragmentShader: `
     uniform sampler2D tDiffuse;
-    uniform float damage;
+    uniform float uTime;
+    uniform float uDamage;
+    uniform float uLowHp;
+    uniform float uDof;
+    uniform float uGrain;
+    uniform float uGodRays;
+    uniform vec2 uMoonScreen;
     varying vec2 vUv;
+
+    float rand(vec2 co) {
+      return fract(sin(dot(co.xy, vec2(12.9898, 78.233))) * 43758.5453);
+    }
+
     void main() {
-      vec2 off = (vUv - 0.5) * (0.008 * damage);
-      float r = texture2D(tDiffuse, vUv + off).r;
-      float g = texture2D(tDiffuse, vUv).g;
-      float b = texture2D(tDiffuse, vUv - off).b;
-      vec3 col = vec3(r, g, b);
-      float d = distance(vUv, vec2(0.5));
-      col *= smoothstep(0.92, 0.25, d);
-      col.r += damage * 0.35 * smoothstep(0.3, 0.8, d);
+      vec2 centered = vUv - 0.5;
+      float dist = length(centered);
+
+      // Лёгкий DoF по краям при натяжении лука + размытие при ранении
+      float blurAmt = (uDof * 0.0022 + uDamage * 0.0025) * smoothstep(0.18, 0.72, dist);
+      float ca = (0.002 + uDamage * 0.011) * dist;
+
+      vec3 col;
+      col.r = texture2D(tDiffuse, vUv + centered * ca).r;
+      col.g = texture2D(tDiffuse, vUv).g;
+      col.b = texture2D(tDiffuse, vUv - centered * ca).b;
+
+      if (blurAmt > 0.0001) {
+        vec3 b = (
+          texture2D(tDiffuse, vUv + vec2(blurAmt, 0.0)).rgb +
+          texture2D(tDiffuse, vUv - vec2(blurAmt, 0.0)).rgb +
+          texture2D(tDiffuse, vUv + vec2(0.0, blurAmt)).rgb +
+          texture2D(tDiffuse, vUv - vec2(0.0, blurAmt)).rgb
+        ) * 0.25;
+        col = mix(col, b, 0.55);
+      }
+
+      // Экранная аппроксимация лунных God Rays (холодное свечение от положения луны)
+      if (uGodRays > 0.001) {
+        float moonDist = distance(vUv, uMoonScreen);
+        float halo = exp(-moonDist * 4.2) * uGodRays;
+        col += vec3(0.32, 0.48, 0.72) * halo;
+      }
+
+      // Виньетка + пульсация сердцебиения при уроне / низком HP
+      float pulse = (sin(uTime * 6.5) * 0.5 + 0.5) * uLowHp;
+      float vig = smoothstep(0.95, 0.24, dist);
+      col *= mix(0.68, 1.0, vig);
+      float bloodEdge = smoothstep(0.28, 0.82, dist) * clamp(uDamage * 0.65 + pulse * 0.42, 0.0, 0.85);
+      col = mix(col, vec3(0.55, 0.03, 0.03), bloodEdge);
+
+      // Тонкий film grain для кинематографичной тёмной картинки
+      if (uGrain > 0.001) {
+        col += (rand(vUv + fract(uTime)) - 0.5) * uGrain;
+      }
+
       gl_FragColor = vec4(col, 1.0);
     }
   `
 };
+
+// WHY: Процедурный скайбокс с вертикальным градиентом «проклятой ночи», облачностью и диском луны
+function createNightSkybox() {
+  const geo = new THREE.SphereGeometry(125, 24, 16);
+  const mat = new THREE.ShaderMaterial({
+    side: THREE.BackSide,
+    depthWrite: false,
+    uniforms: {
+      uTime: { value: 0 },
+      uMoonDir: { value: new THREE.Vector3(0.32, 0.48, 0.82).normalize() }
+    },
+    vertexShader: `
+      varying vec3 vDir;
+      void main() {
+        vDir = normalize(position);
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: `
+      uniform float uTime;
+      uniform vec3 uMoonDir;
+      varying vec3 vDir;
+
+      void main() {
+        float h = clamp(vDir.y, 0.0, 1.0);
+        vec3 horizon = vec3(0.08, 0.11, 0.16);
+        vec3 zenith  = vec3(0.015, 0.022, 0.045);
+        vec3 col = mix(horizon, zenith, pow(h, 0.55));
+
+        // Мягкие ночные облака
+        float cloud = sin(vDir.x * 7.0 + uTime * 0.04) * cos(vDir.z * 6.0 - uTime * 0.03);
+        col += vec3(0.03, 0.045, 0.07) * smoothstep(0.2, 0.9, cloud) * smoothstep(0.05, 0.45, h);
+
+        // Луна + холодное гало
+        float m = dot(normalize(vDir), uMoonDir);
+        col += vec3(0.75, 0.86, 1.0) * smoothstep(0.9965, 0.9982, m);
+        col += vec3(0.18, 0.28, 0.45) * pow(max(0.0, m), 28.0);
+
+        gl_FragColor = vec4(col, 1.0);
+      }
+    `
+  });
+  return new THREE.Mesh(geo, mat);
+}
 
 class GameClient {
   constructor() {
@@ -47,11 +164,35 @@ class GameClient {
     this.audio = new AudioSystem();
     this.map = null;
     this.playing = false;
+
     this.damageFlash = 0;
-    this.lowQuality = false;
+    this.lowHpFactor = 0;
+    this.cameraShake = 0;
+    this.hitStopTimer = 0;
+    this.menuOrbitAngle = 0;
+
+    this.qualityName = localStorage.getItem('m4d_quality') || 'HIGH';
+    if (!QUALITY_PRESETS[this.qualityName]) this.qualityName = 'HIGH';
     this.fpsFrames = 0;
     this.fpsTime = performance.now();
+    this.lowFpsStreak = 0;
     this.currentFps = 60;
+
+    this.myRangedWeapon = 'bow';
+    this.myMeleeWeapon = 'sword';
+    this.myAmmo = 36;
+    this.myState = 'alive';
+    this.myBlocking = false;
+    this.myHasShield = true;
+    this.myClass = 'swordsman';
+    this.cameraMode = 'first';
+    this.headBobT = 0;
+
+    this.bowDrawTime = 0;
+    this.bowDrawing = false;
+    this.bowCharge = 0;
+    this.bowOverhold = 0;
+    this.bowSpreadMult = 1.0;
 
     this.playerMeshes = new Map();
     this.zombieMeshes = new Map();
@@ -60,7 +201,8 @@ class GameClient {
     this.projMeshes = new Map();
     this.fireMeshes = new Map();
     this.torchLights = [];
-    this.wallMeshes = [];
+    this.colliderMeshes = []; // WHY: Отдельный массив стен/пола ускоряет raycast камеры в 3–5 раз
+    this.decorMeshes = [];
     this.drawbridgeMesh = null;
     this.safeGateMeshes = new Map();
 
@@ -79,65 +221,148 @@ class GameClient {
       }
 
       this.renderer = new THREE.WebGLRenderer({ canvas: this.canvas, antialias: true, powerPreference: 'high-performance' });
-      this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, CONFIG.GRAPHICS.MAX_DPR));
       this.renderer.setSize(window.innerWidth, window.innerHeight);
-      this.renderer.shadowMap.enabled = true;
       this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
       this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-      this.renderer.toneMappingExposure = 1.05;
+      this.renderer.toneMappingExposure = 1.08;
 
       this.scene = new THREE.Scene();
-      this.scene.background = new THREE.Color(0x0b0e14);
-      this.scene.fog = new THREE.FogExp2(0x0d1016, 0.022);
+      this.scene.fog = new THREE.FogExp2(0x0c1118, 0.02);
 
-      this.camera = new THREE.PerspectiveCamera(68, window.innerWidth / window.innerHeight, 0.2, 140);
+      this.skybox = createNightSkybox();
+      this.scene.add(this.skybox);
+
+      this.camera = new THREE.PerspectiveCamera(74, window.innerWidth / window.innerHeight, 0.08, 160);
+      this.camera.rotation.order = 'YXZ';
+      this.fpRig = createFirstPersonRig();
+      this.camera.add(this.fpRig);
+      this.scene.add(this.camera);
+
       this.mats = createMaterialLibrary();
       this.bloodPool = new BloodDecalPool(this.scene);
       this.particles = new ParticleSystem(this.scene);
+      this.corpses = new ZombieCorpseManager(this.scene, this.particles);
       this.raycaster = new THREE.Raycaster();
 
-      const hemi = new THREE.HemisphereLight(0x4c6282, 0x1a1510, 0.45);
+      // Прогнозируемая баллистическая дуга стрелы (до 8 м, стиль M&B)
+      this._initTrajectoryLine();
+
+      // Освещение: полусферический + основной лунный свет + холодный rim light сзади для силуэта
+      const hemi = new THREE.HemisphereLight(0x526d94, 0x1a1410, 0.42);
       this.scene.add(hemi);
-      this.moonLight = new THREE.DirectionalLight(0x7c9bc4, 0.9);
+
+      this.moonLight = new THREE.DirectionalLight(0x8cb0de, 1.05);
       this.moonLight.castShadow = true;
-      this.moonLight.shadow.mapSize.set(1024, 1024);
+      // WHY: shadow.bias + normalBias устраняют shadow acne на low-poly гранях без отрыва теней (peter-panning)
+      this.moonLight.shadow.bias = -0.0004;
+      this.moonLight.shadow.normalBias = 0.035;
       this.moonLight.shadow.camera.near = 2;
-      this.moonLight.shadow.camera.far = 90;
-      const d = 28;
+      this.moonLight.shadow.camera.far = 110;
+      const d = 34;
       this.moonLight.shadow.camera.left = -d;
       this.moonLight.shadow.camera.right = d;
       this.moonLight.shadow.camera.top = d;
       this.moonLight.shadow.camera.bottom = -d;
       this.scene.add(this.moonLight, this.moonLight.target);
 
+      this.rimLight = new THREE.DirectionalLight(0x4a77a8, 0.48);
+      this.rimLight.position.set(-20, 18, 25);
+      this.scene.add(this.rimLight, this.rimLight.target);
+
       for (let i = 0; i < CONFIG.GRAPHICS.MAX_ACTIVE_TORCH_LIGHTS; i++) {
-        const l = new THREE.PointLight(0xff8c38, 12, 16, 1.8);
+        const l = new THREE.PointLight(0xff8a32, 13, 17, 1.75);
         l.position.set(0, -100, 0);
         this.scene.add(l);
         this.torchLights.push(l);
       }
 
+      // Пост-обработка: RenderPass -> SSAOPass -> UnrealBloomPass -> MedievalPostShader
       this.composer = new EffectComposer(this.renderer);
       this.composer.addPass(new RenderPass(this.scene, this.camera));
-      this.bloomPass = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 0.42, 0.5, 0.72);
+
+      this.ssaoPass = new SSAOPass(this.scene, this.camera, window.innerWidth, window.innerHeight);
+      this.ssaoPass.kernelRadius = 10;
+      this.ssaoPass.minDistance = 0.002;
+      this.ssaoPass.maxDistance = 0.12;
+      this.composer.addPass(this.ssaoPass);
+
+      this.bloomPass = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 0.46, 0.55, 0.7);
       this.composer.addPass(this.bloomPass);
-      this.postPass = new ShaderPass(VignetteChromaticShader);
+
+      this.postPass = new ShaderPass(MedievalPostShader);
       this.composer.addPass(this.postPass);
+
+      this.applyQualityPreset(this.qualityName);
+      this._buildMenuPreviewBackdrop();
 
       window.addEventListener('resize', () => {
         this.camera.aspect = window.innerWidth / window.innerHeight;
         this.camera.updateProjectionMatrix();
         this.renderer.setSize(window.innerWidth, window.innerHeight);
         this.composer.setSize(window.innerWidth, window.innerHeight);
+        this.ssaoPass.setSize(window.innerWidth, window.innerHeight);
       });
 
-      this.input = new InputManager(this.canvas, (type, slot) => this._onLocalAction(type, slot));
+      this.input = new InputManager(
+        this.canvas,
+        (type, slot) => this._onLocalAction(type, slot),
+        (ev) => this._onBowEvent(ev)
+      );
       this.lastFrame = performance.now();
       requestAnimationFrame((t) => this._loop(t));
     } catch (err) {
       document.getElementById('fallback-reason').textContent = err.message;
       document.getElementById('fallback-screen').classList.remove('hidden');
     }
+  }
+
+  applyQualityPreset(name) {
+    const p = QUALITY_PRESETS[name] || QUALITY_PRESETS.HIGH;
+    this.qualityName = name;
+    localStorage.setItem('m4d_quality', name);
+
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, p.dpr));
+    this.renderer.shadowMap.enabled = p.shadows;
+    this.moonLight.castShadow = p.shadows;
+    if (this.moonLight.shadow.mapSize.x !== p.shadowSize) {
+      this.moonLight.shadow.mapSize.set(p.shadowSize, p.shadowSize);
+      this.moonLight.shadow.map?.dispose();
+      this.moonLight.shadow.map = null;
+    }
+    this.ssaoPass.enabled = p.ssao;
+    this.bloomPass.enabled = p.bloom;
+    this.postPass.uniforms.uGrain.value = p.grain;
+    this.postPass.uniforms.uGodRays.value = p.godRays;
+    this.dofEnabled = p.dof;
+  }
+
+  _initTrajectoryLine() {
+    const pts = Array.from({ length: 16 }, () => new THREE.Vector3());
+    const geo = new THREE.BufferGeometry().setFromPoints(pts);
+    const mat = new THREE.LineDashedMaterial({ color: 0xffdf80, dashSize: 0.28, gapSize: 0.22, transparent: true, opacity: 0.7 });
+    this.trajLine = new THREE.Line(geo, mat);
+    this.trajLine.visible = false;
+    this.scene.add(this.trajLine);
+  }
+
+  _buildMenuPreviewBackdrop() {
+    // WHY: Пока игрок в лобби, фон не пустой чёрный экран, а живая ночная сцена деревни с огнями
+    this.menuGroup = new THREE.Group();
+    const gnd = new THREE.Mesh(new THREE.PlaneGeometry(60, 60), this.mats.dirt);
+    gnd.rotation.x = -Math.PI / 2;
+    this.menuGroup.add(gnd);
+    for (let i = 0; i < 6; i++) {
+      const ang = (i / 6) * Math.PI * 2;
+      const house = new THREE.Mesh(new THREE.BoxGeometry(5, 4.5, 6), this.mats.wood);
+      house.position.set(Math.cos(ang) * 14, 2.25, Math.sin(ang) * 14);
+      house.rotation.y = -ang;
+      const fire = new THREE.Mesh(new THREE.OctahedronGeometry(0.28), this.mats.fire);
+      fire.position.set(Math.cos(ang) * 9, 1.5, Math.sin(ang) * 9);
+      this.menuGroup.add(house, fire);
+    }
+    this.torchLights[0].position.set(0, 2.5, 0);
+    this.torchLights[0].intensity = 18;
+    this.scene.add(this.menuGroup);
   }
 
   _initNetworkAndUI() {
@@ -181,6 +406,20 @@ class GameClient {
     document.getElementById('btn-start').onclick = () => this.net.startGame();
     document.getElementById('btn-restart').onclick = () => this.net.restart();
 
+    const qSel = document.getElementById('quality-select');
+    if (qSel) {
+      qSel.value = this.qualityName;
+      qSel.onchange = () => this.applyQualityPreset(qSel.value);
+    }
+    const vSlider = document.getElementById('volume-slider');
+    if (vSlider) {
+      vSlider.value = String(this.audio.volume);
+      vSlider.oninput = () => this.audio.setVolume(vSlider.value);
+    }
+    const savedName = localStorage.getItem('m4d_name');
+    if (savedName) document.getElementById('player-name').value = savedName;
+    document.getElementById('player-name').addEventListener('change', (e) => localStorage.setItem('m4d_name', e.target.value));
+
     const chatInput = document.getElementById('chat-input');
     chatInput.addEventListener('keydown', (e) => {
       if (e.key === 'Enter' && chatInput.value.trim()) {
@@ -218,11 +457,13 @@ class GameClient {
   _buildWorld(map) {
     this.map = map;
     this.playing = true;
+    if (this.menuGroup) { this.scene.remove(this.menuGroup); this.menuGroup = null; }
 
-    for (const m of [...this.wallMeshes, ...this.doorMeshes.values(), ...this.propMeshes.values(), ...this.playerMeshes.values(), ...this.zombieMeshes.values()]) {
+    for (const m of [...this.colliderMeshes, ...this.decorMeshes, ...this.doorMeshes.values(), ...this.propMeshes.values(), ...this.playerMeshes.values(), ...this.zombieMeshes.values()]) {
       this.scene.remove(m);
     }
-    this.wallMeshes = [];
+    this.colliderMeshes = [];
+    this.decorMeshes = [];
     this.doorMeshes.clear();
     this.propMeshes.clear();
     this.playerMeshes.clear();
@@ -233,22 +474,26 @@ class GameClient {
     floor.position.set(0, 0, map.totalLength / 2);
     floor.receiveShadow = true;
     this.scene.add(floor);
-    this.wallMeshes.push(floor);
+    this.colliderMeshes.push(floor);
 
     for (const w of map.walls) {
       const mat = w.mat === 'tree' ? this.mats.tree : w.mat === 'wood' ? this.mats.wood : this.mats.stone;
-      const mesh = new THREE.Mesh(new THREE.BoxGeometry(w.sx, w.sy, w.sz), mat);
+      const geo = w.mat === 'tree'
+        ? new THREE.CylinderGeometry(w.sx * 0.35, w.sx * 0.55, w.sy, 7)
+        : new THREE.BoxGeometry(w.sx, w.sy, w.sz);
+      const mesh = new THREE.Mesh(geo, mat);
       mesh.position.set(w.x, w.y, w.z);
       mesh.castShadow = true;
       mesh.receiveShadow = true;
       this.scene.add(mesh);
-      this.wallMeshes.push(mesh);
+      this.colliderMeshes.push(mesh);
 
       if (w.mat === 'tree') {
-        const crown = new THREE.Mesh(new THREE.ConeGeometry(2.4, 4.5, 6), this.mats.foliage);
-        crown.position.set(w.x, w.sy + 1.2, w.z);
+        const crown = new THREE.Mesh(new THREE.ConeGeometry(2.5, 4.8, 7), this.mats.foliage);
+        crown.position.set(w.x, w.sy + 1.1, w.z);
+        crown.castShadow = true;
         this.scene.add(crown);
-        this.wallMeshes.push(crown);
+        this.decorMeshes.push(crown);
       }
     }
 
@@ -260,29 +505,31 @@ class GameClient {
 
     for (const p of map.props) {
       const geo = p.kind === 'barrel'
-        ? new THREE.CylinderGeometry(p.sx / 2, p.sx / 2, p.sy, 10)
+        ? new THREE.CylinderGeometry(p.sx * 0.45, p.sx * 0.48, p.sy, 10)
         : new THREE.BoxGeometry(p.sx, p.sy, p.sz);
       const mesh = new THREE.Mesh(geo, this.mats.wood);
       mesh.position.set(p.x, p.y, p.z);
       mesh.castShadow = true;
+      mesh.receiveShadow = true;
       this.scene.add(mesh);
       this.propMeshes.set(p.id, mesh);
     }
 
     for (const t of map.torches) {
-      const stick = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.08, 1.1, 6), this.mats.wood);
+      const stick = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.075, 1.1, 6), this.mats.wood);
       stick.position.set(t.x, t.y - 0.5, t.z);
-      const flame = new THREE.Mesh(new THREE.OctahedronGeometry(0.2), this.mats.fire);
-      flame.position.set(t.x, t.y + 0.12, t.z);
+      const flame = new THREE.Mesh(new THREE.OctahedronGeometry(0.22), this.mats.fire);
+      flame.position.set(t.x, t.y + 0.14, t.z);
       this.scene.add(stick, flame);
-      this.wallMeshes.push(stick, flame);
+      this.decorMeshes.push(stick, flame);
     }
 
     for (const c of map.weaponCaches) {
       const crate = new THREE.Mesh(new THREE.BoxGeometry(1.4, 0.8, 0.9), this.mats.metal);
       crate.position.set(c.x, 0.4, c.z);
+      crate.castShadow = true;
       this.scene.add(crate);
-      this.wallMeshes.push(crate);
+      this.decorMeshes.push(crate);
     }
 
     for (const inter of map.interactives) {
@@ -296,7 +543,7 @@ class GameClient {
         const lever = new THREE.Mesh(new THREE.BoxGeometry(0.4, 1.4, 0.4), this.mats.fire);
         lever.position.set(inter.leverX, 0.7, inter.leverZ);
         this.scene.add(lever);
-        this.wallMeshes.push(lever);
+        this.decorMeshes.push(lever);
       } else if (inter.kind === 'safe_room_gate') {
         const gate = new THREE.Mesh(new THREE.BoxGeometry(inter.sx, inter.sy, inter.sz), this.mats.metal);
         gate.position.set(inter.x, inter.y, inter.exitZ);
@@ -306,25 +553,142 @@ class GameClient {
         const horn = new THREE.Mesh(new THREE.ConeGeometry(0.5, 1.4, 8), this.mats.metal);
         horn.position.set(inter.x, 1.1, inter.z);
         this.scene.add(horn);
-        this.wallMeshes.push(horn);
+        this.decorMeshes.push(horn);
       }
     }
 
     if (map.evacZone) {
       const ship = createShipMesh(map.evacZone, this.mats);
       this.scene.add(ship);
-      this.wallMeshes.push(ship);
+      this.decorMeshes.push(ship);
     }
+  }
+
+  _onBowEvent(ev) {
+    if (!this.playing) return;
+    this.audio.unlock();
+    const w = CONFIG.RANGED_WEAPONS[this.myRangedWeapon] || CONFIG.RANGED_WEAPONS.bow;
+    if (!w.bowDraw) {
+      if (ev === 'start') {
+        this._onLocalAction('ranged');
+        this.fpRig.userData.recoil = 0.85;
+        this.cameraShake = Math.max(this.cameraShake, 0.25);
+      }
+      return;
+    }
+    if (ev === 'start') {
+      this.bowDrawing = true;
+      this.bowDrawTime = 0;
+      this.bowCharge = 0;
+      this.bowOverhold = 0;
+      this.audio.play3D('bow_draw', this.net.localPos.x, this.net.localPos.y + 1, this.net.localPos.z);
+    } else if (ev === 'cancel') {
+      this.bowDrawing = false;
+      this.bowDrawTime = 0;
+      this.bowCharge = 0;
+      this.bowOverhold = 0;
+    } else if (ev === 'release' && this.bowDrawing) {
+      const charge = Math.max(0.22, this.bowCharge);
+      const spreadMult = this.bowSpreadMult;
+      this.bowDrawing = false;
+      this.bowDrawTime = 0;
+      this.bowCharge = 0;
+      this.bowOverhold = 0;
+      this.fpRig.userData.recoil = 0.65 * charge;
+      this.cameraShake = Math.max(this.cameraShake, 0.16 * charge);
+
+      const dir = new THREE.Vector3();
+      this.camera.getWorldDirection(dir);
+      this.net.sendAction({
+        type: 'ranged', charge, spreadMult,
+        origin: [this.net.localPos.x, this.net.localPos.y + 0.62, this.net.localPos.z],
+        dir: [dir.x, dir.y, dir.z]
+      });
+    }
+  }
+
+  _updateBowAndReticle(dt) {
+    const cross = document.getElementById('crosshair');
+    if (!cross) return;
+    const w = CONFIG.RANGED_WEAPONS[this.myRangedWeapon] || CONFIG.RANGED_WEAPONS.bow;
+    const cls = CONFIG.CLASSES[this.myClass] || CONFIG.CLASSES.archer;
+    const drawTarget = (w.drawTime || 0.95) * (cls.rangedReloadMult || 1);
+    const overhold = w.overholdTime || 2.2;
+
+    const moving = Math.hypot(
+      (this.input.keys.has('KeyD') ? 1 : 0) - (this.input.keys.has('KeyA') ? 1 : 0),
+      (this.input.keys.has('KeyW') ? 1 : 0) - (this.input.keys.has('KeyS') ? 1 : 0)
+    ) > 0.1;
+
+    if (this.bowDrawing && w.bowDraw) {
+      this.bowDrawTime += dt;
+      this.bowCharge = Math.min(1, this.bowDrawTime / drawTarget);
+      this.bowOverhold = this.bowDrawTime > drawTarget + overhold
+        ? Math.min(1, (this.bowDrawTime - drawTarget - overhold) / 2.0)
+        : 0;
+
+      const movePenalty = moving ? 0.25 : 0;
+      const accuracyGap = (1 - this.bowCharge) + this.bowOverhold * 0.95 + movePenalty;
+      this.bowSpreadMult = 1.0 + accuracyGap * 8.5;
+
+      const shake = this.bowOverhold > 0 ? Math.sin(performance.now() * 0.04) * this.bowOverhold * 4 : 0;
+      const px = Math.round(6 + accuracyGap * 36 + shake);
+      cross.style.setProperty('--spread', `${Math.max(4, px)}px`);
+      const sweet = this.bowCharge >= 0.88 && this.bowOverhold === 0;
+      cross.style.setProperty('--ret-color', this.bowOverhold > 0.2 ? '#ff5544' : sweet ? '#ffe066' : '#f0e2c8');
+
+      // Обновляем пунктирную баллистическую дугу стрелы (до 8 м)
+      this._updateTrajectoryPreview(w);
+    } else {
+      this.trajLine.visible = false;
+      const basePx = this.input.weaponMode === 'ranged' ? (moving ? 22 : 16) : 11;
+      cross.style.setProperty('--spread', `${basePx}px`);
+      cross.style.setProperty('--ret-color', 'rgba(255, 232, 190, 0.85)');
+    }
+
+    const targetFov = this.bowDrawing ? 56 : 74;
+    if (Math.abs(this.camera.fov - targetFov) > 0.1) {
+      this.camera.fov += (targetFov - this.camera.fov) * (1 - Math.exp(-10 * dt));
+      this.camera.updateProjectionMatrix();
+    }
+
+    const targetDof = this.bowDrawing && this.dofEnabled ? this.bowCharge : 0;
+    this.postPass.uniforms.uDof.value += (targetDof - this.postPass.uniforms.uDof.value) * Math.min(1, dt * 8);
+  }
+
+  _updateTrajectoryPreview(w) {
+    this.trajLine.visible = true;
+    const dir = new THREE.Vector3();
+    this.camera.getWorldDirection(dir);
+    const speed = w.speed * (0.42 + 0.58 * Math.max(0.22, this.bowCharge));
+    const grav = w.gravity || 11.5;
+    const start = new THREE.Vector3(this.net.localPos.x, this.net.localPos.y + 0.6, this.net.localPos.z).addScaledVector(dir, 0.7);
+    const posAttr = this.trajLine.geometry.attributes.position;
+    const maxTime = 8.0 / Math.max(10, speed);
+    for (let i = 0; i < 16; i++) {
+      const t = (i / 15) * maxTime;
+      posAttr.setXYZ(i, start.x + dir.x * speed * t, start.y + dir.y * speed * t - 0.5 * grav * t * t, start.z + dir.z * speed * t);
+    }
+    posAttr.needsUpdate = true;
+    this.trajLine.computeLineDistances();
   }
 
   _onLocalAction(type, slot) {
     if (!this.playing) return;
     this.audio.unlock();
 
-    // Мгновенный отклик анимации взмаха/броска на локальном персонаже
+    if (type === 'toggle_cam') {
+      this.cameraMode = this.cameraMode === 'first' ? 'third' : 'first';
+      this.fpRig.visible = this.cameraMode === 'first';
+      this._showBanner(this.cameraMode === 'first' ? 'Вид от 1-го лица' : 'Вид от 3-го лица');
+      return;
+    }
     if (type === 'melee' || type === 'throw') {
-      const myMesh = this.playerMeshes.get(this.net.selfId);
-      if (myMesh?.userData.rig) myMesh.userData.rig.swingT = 1.0;
+      triggerMeleeSwing(this.playerMeshes.get(this.net.selfId));
+      if (this.fpRig) {
+        this.fpRig.userData.swingActive = true;
+        this.fpRig.userData.swingPhase = 0.001;
+      }
     }
 
     const dir = new THREE.Vector3();
@@ -339,6 +703,19 @@ class GameClient {
   _onSnapshot(snap) {
     const me = snap.players.find((p) => p.id === this.net.selfId);
     if (me) {
+      this.myRangedWeapon = me.ranged;
+      this.myMeleeWeapon = me.melee;
+      this.myAmmo = me.ammo;
+      this.myState = me.state;
+      this.myBlocking = me.blocking;
+      this.myClass = me.cls;
+      this.myHasShield = !!CONFIG.CLASSES[me.cls]?.hasShield;
+      this.lowHpFactor = me.hp < me.maxHp * 0.35 ? 1 - me.hp / (me.maxHp * 0.35) : 0;
+
+      if (this._initModeClass !== me.cls) {
+        this._initModeClass = me.cls;
+        if (me.cls === 'archer') this.input.setWeaponMode('ranged');
+      }
       document.getElementById('hp-fill').style.width = `${Math.max(0, (me.hp / me.maxHp) * 100)}%`;
       document.getElementById('hp-text').textContent = me.state === 'downed' ? `РАНЕН (${me.hp})` : `${me.hp}/${me.maxHp}`;
       document.getElementById('stam-fill').style.width = `${me.stam}%`;
@@ -355,7 +732,7 @@ class GameClient {
       obj.textContent = `ОБОРОНА ПОРТА! Корабль отплывает через: ${snap.evacTimer} с`;
     } else {
       const segNames = ['Деревня', 'Лес', 'Мост', 'Замок и порт'];
-      obj.textContent = `Сегмент ${snap.checkpoint + 1}/4: ${segNames[snap.checkpoint] || 'Порт'} · ИИ: ${snap.directorState}`;
+      obj.textContent = `Сегмент ${snap.checkpoint + 1}/4: ${segNames[snap.checkpoint] || 'Порт'} · ${this.qualityName}`;
     }
 
     const teamEl = document.getElementById('team-panel');
@@ -368,33 +745,50 @@ class GameClient {
       teamEl.appendChild(card);
     }
 
+    this.audio.setZone(snap.checkpoint);
+    this.audio.setCombatIntensity(snap.evacActive || snap.directorState === 'PEAK');
     document.getElementById('ping-display').textContent = `${this.net.pingMs} мс`;
     this._drawMinimap(snap, me);
   }
 
   _onServerEvent(ev) {
     if (ev.kind === 'hit') {
-      this.particles.emit(ev.x, ev.y, ev.z, 10, 0x9e0b0b, 4.5, 14, 0.5);
+      this.particles.emit(ev.x, ev.y, ev.z, 12, 0x9e0b0b, 4.8, 14, 0.55, { size: 15 });
+      this.audio.play3D('hit', ev.x, ev.y, ev.z, { armored: ev.dmg < 20 });
+      if (ev.dmg < 20) this.particles.emit(ev.x, ev.y, ev.z, 8, 0xffcc66, 6.5, 16, 0.45, { size: 9, bounce: 0.55 });
+      this._spawnDamageNumber(ev.x, ev.y + 0.5, ev.z, ev.dmg, ev.headshot, ev.isPlayer && ev.targetId === this.net.selfId);
+      if (ev.isPlayer && ev.targetId === this.net.selfId) this.audio.duck(0.6, 0.7);
       this.bloodPool.spawn(ev.x, ev.z);
       const targetMesh = ev.isPlayer ? this.playerMeshes.get(ev.targetId) : this.zombieMeshes.get(ev.targetId);
-      if (targetMesh?.userData.rig) targetMesh.userData.rig.hurtT = 1.0;
-      if (ev.isPlayer && ev.targetId === this.net.selfId) this.damageFlash = 1.0;
+      triggerFlinch(targetMesh);
+
+      if (ev.isPlayer && ev.targetId === this.net.selfId) {
+        this.damageFlash = 1.0;
+        this.cameraShake = Math.max(this.cameraShake, 0.45);
+        navigator.vibrate?.(60);
+      } else if (!ev.isPlayer && Math.hypot(ev.x - this.net.localPos.x, ev.z - this.net.localPos.z) < 4.2) {
+        // WHY: Короткий hit-stop (45 мс) и микро-тряска при попадании в ближнем бою создают тактильный вес удара
+        this.hitStopTimer = 0.045;
+        this.cameraShake = Math.max(this.cameraShake, ev.headshot ? 0.3 : 0.16);
+        this.fpRig.userData.recoil = 0.5;
+        navigator.vibrate?.(25);
+      }
     } else if (ev.kind === 'shot') {
       this.audio.play3D(ev.weapon === 'crossbow' ? 'crossbow' : 'bow', ev.x, ev.y, ev.z);
     } else if (ev.kind === 'break') {
       this.audio.play3D('break', ev.x, ev.y, ev.z);
-      this.particles.emit(ev.x, ev.y, ev.z, 18, 0x7a5432, 6, 16, 0.8);
+      this.particles.emit(ev.x, ev.y, ev.z, 20, 0x7a5432, 6.2, 16, 0.85);
+      this.cameraShake = Math.max(this.cameraShake, 0.2);
     } else if (ev.kind === 'sound') {
       this.audio.play3D(ev.sound, ev.x, ev.y, ev.z);
       if (ev.sound === 'zombie_attack') {
         for (const zm of this.zombieMeshes.values()) {
-          if (Math.hypot(zm.position.x - ev.x, zm.position.z - ev.z) < 2.5 && zm.userData.rig) {
-            zm.userData.rig.swingT = 1.0;
-          }
+          if (Math.hypot(zm.position.x - ev.x, zm.position.z - ev.z) < 2.6) triggerMeleeSwing(zm);
         }
       }
     } else if (ev.kind === 'horde') {
       this._showBanner(ev.title);
+      this.cameraShake = Math.max(this.cameraShake, 0.35);
       this.audio.play3D('horn', this.net.localPos.x, 2, this.net.localPos.z);
     } else if (ev.kind === 'checkpoint') {
       this._showBanner('ЧЕКПОИНТ! Безопасная комната');
@@ -408,6 +802,31 @@ class GameClient {
         : 'Возрождение на последнем чекпоинте через 4 секунды...';
       document.getElementById('end-screen').classList.remove('hidden');
     }
+  }
+
+  _spawnDamageNumber(x, y, z, dmg, isCrit, isSelf) {
+    const layer = document.getElementById('damage-layer');
+    if (!layer || !dmg) return;
+    const p = new THREE.Vector3(x, y, z).project(this.camera);
+    if (p.z > 1) return;
+    const el = document.createElement('div');
+    el.className = `dmg-num${isCrit ? ' crit' : ''}${isSelf ? ' self' : ''}`;
+    el.textContent = isCrit ? `${dmg}!` : `${dmg}`;
+    el.style.left = `${(p.x * 0.5 + 0.5) * 100}%`;
+    el.style.top = `${(-p.y * 0.5 + 0.5) * 100}%`;
+    layer.appendChild(el);
+    setTimeout(() => el.remove(), 860);
+  }
+
+  _pushKillFeed(text) {
+    const kf = document.getElementById('kill-feed');
+    if (!kf) return;
+    const el = document.createElement('div');
+    el.className = 'kf-item';
+    el.textContent = text;
+    kf.prepend(el);
+    while (kf.children.length > 4) kf.lastChild.remove();
+    setTimeout(() => el.remove(), 4500);
   }
 
   _showBanner(text) {
@@ -480,13 +899,16 @@ class GameClient {
         mesh.position.set(lerp(pPrev.x, pNext.x), lerp(pPrev.y, pNext.y), lerp(pPrev.z, pNext.z));
         mesh.rotation.y = pNext.yaw;
       }
-      mesh.visible = pNext.state !== 'dead';
+      mesh.visible = pNext.state !== 'dead' && !(isSelf && this.cameraMode === 'first');
       animateCharacter(
         mesh,
-        { lifeState: pNext.state, blocking: pNext.blocking, rolling: pNext.rolling },
+        { lifeState: pNext.state, blocking: pNext.blocking, rolling: pNext.rolling, drawing: isSelf && this.bowDrawing ? this.bowCharge : 0 },
         dt,
         this.camera.position,
-        isSelf ? () => this.audio.play3D('step', mesh.position.x, mesh.position.y, mesh.position.z) : null
+        isSelf ? (isSprint) => {
+          this.audio.play3D('step', mesh.position.x, mesh.position.y, mesh.position.z);
+          if (isSprint) this.particles.emit(mesh.position.x, 0.12, mesh.position.z, 3, 0x5c5346, 1.4, 4, 0.35);
+        } : null
       );
     }
     for (const [id, m] of this.playerMeshes.entries()) {
@@ -505,18 +927,22 @@ class GameClient {
       const zPrev = prev.zombies.find((z) => z.id === zNext.id) || zNext;
       mesh.position.set(lerp(zPrev.x, zNext.x), lerp(zPrev.y, zNext.y), lerp(zPrev.z, zNext.z));
       mesh.rotation.y = zNext.yaw;
-      animateCharacter(
-        mesh,
-        { hp: zNext.hp, maxHp: zNext.maxHp, stunned: zNext.stunned },
-        dt,
-        this.camera.position
-      );
+      animateCharacter(mesh, { hp: zNext.hp, maxHp: zNext.maxHp, stunned: zNext.stunned }, dt, this.camera.position);
       if (zNext.burning && Math.random() < 0.25) {
         this.particles.emit(mesh.position.x, mesh.position.y + 0.6, mesh.position.z, 1, 0xff6600, 1.5, -2, 0.4);
       }
     }
+    // WHY: Умершие зомби передаются в ZombieCorpseManager (ragdoll-lite + dissolve) вместо мгновенного исчезновения
     for (const [id, m] of this.zombieMeshes.entries()) {
-      if (!activeZ.has(id)) { this.scene.remove(m); this.zombieMeshes.delete(id); }
+      if (!activeZ.has(id)) {
+        const dx = m.position.x - this.net.localPos.x;
+        const dz = m.position.z - this.net.localPos.z;
+        const d = Math.hypot(dx, dz) || 1;
+        const zName = CONFIG.ZOMBIES[m.userData.rig?.type]?.name || 'Нежить';
+        this._pushKillFeed(`Отряд ⚔ ${zName}`);
+        this.corpses.spawnFromMesh(m, (dx / d) * 4.5, (dz / d) * 4.5);
+        this.zombieMeshes.delete(id);
+      }
     }
 
     for (const d of next.doors) {
@@ -544,14 +970,14 @@ class GameClient {
       activePr.add(pr.id);
       let m = this.projMeshes.get(pr.id);
       if (!m) {
-        m = new THREE.Mesh(
-          new THREE.SphereGeometry(0.14, 6, 6),
-          pr.kind === 'fire_arrow' || pr.kind === 'torch' ? this.mats.fire : this.mats.metal
-        );
+        m = createProjectileMesh(pr.kind, this.mats);
         this.scene.add(m);
         this.projMeshes.set(pr.id, m);
       }
       m.position.set(pr.x, pr.y, pr.z);
+      if (pr.vx !== undefined && (Math.abs(pr.vx) + Math.abs(pr.vy) + Math.abs(pr.vz) > 0.2)) {
+        m.lookAt(pr.x + pr.vx, pr.y + pr.vy, pr.z + pr.vz);
+      }
     }
     for (const [id, m] of this.projMeshes.entries()) {
       if (!activePr.has(id)) { this.scene.remove(m); this.projMeshes.delete(id); }
@@ -569,8 +995,8 @@ class GameClient {
       }
       m.position.set(f.x, f.y, f.z);
       m.material = f.burning ? this.mats.fire : this.mats.oil;
-      if (f.burning && Math.random() < 0.4) {
-        this.particles.emit(f.x + (Math.random() - 0.5) * f.r, 0.2, f.z + (Math.random() - 0.5) * f.r, 1, 0xff7722, 1.6, -3, 0.5);
+      if (f.burning && Math.random() < 0.45) {
+        this.particles.emit(f.x + (Math.random() - 0.5) * f.r, 0.2, f.z + (Math.random() - 0.5) * f.r, 1, 0xff7722, 1.8, -3, 0.5);
       }
     }
     for (const [id, m] of this.fireMeshes.entries()) {
@@ -590,26 +1016,70 @@ class GameClient {
   }
 
   _updateCameraAndLights(dt) {
-    const target = new THREE.Vector3(this.net.localPos.x, this.net.localPos.y + 1.35, this.net.localPos.z);
-    const idealDist = 4.6;
-    const camDir = new THREE.Vector3(
-      Math.sin(this.input.yaw) * Math.cos(this.input.pitch),
-      -Math.sin(this.input.pitch),
-      Math.cos(this.input.yaw) * Math.cos(this.input.pitch)
-    ).normalize();
+    const moving = Math.hypot(
+      (this.input.keys.has('KeyD') ? 1 : 0) - (this.input.keys.has('KeyA') ? 1 : 0),
+      (this.input.keys.has('KeyW') ? 1 : 0) - (this.input.keys.has('KeyS') ? 1 : 0)
+    ) > 0.1;
 
-    let dist = idealDist;
-    this.raycaster.set(target, camDir);
-    this.raycaster.far = idealDist;
-    const hits = this.raycaster.intersectObjects(this.wallMeshes, false);
-    if (hits.length > 0) dist = Math.max(1.1, hits[0].distance - 0.35);
+    this.cameraShake = Math.max(0, this.cameraShake - dt * 2.8);
+    const shakeX = (Math.random() - 0.5) * this.cameraShake * 0.14;
+    const shakeY = (Math.random() - 0.5) * this.cameraShake * 0.14;
 
-    const desiredPos = target.clone().addScaledVector(camDir, dist);
-    this.camera.position.lerp(desiredPos, Math.min(1, dt * 16));
-    this.camera.lookAt(target);
+    const target = new THREE.Vector3(this.net.localPos.x, this.net.localPos.y + 0.68, this.net.localPos.z);
 
-    this.moonLight.position.set(target.x + 18, 34, target.z - 16);
+    if (this.cameraMode === 'first') {
+      this.headBobT += dt * (moving ? 10.0 : 1.5);
+      const bobY = moving && this.myState === 'alive' ? Math.sin(this.headBobT) * 0.055 : 0;
+      const eyeOffset = this.myState === 'downed' ? -0.35 : 0.68;
+      this.camera.position.set(this.net.localPos.x + shakeX, this.net.localPos.y + eyeOffset + bobY + shakeY, this.net.localPos.z);
+      this.camera.rotation.set(this.input.pitch + shakeY * 0.25, this.input.yaw + shakeX * 0.25, 0, 'YXZ');
+
+      this.fpRig.visible = this.myState !== 'dead';
+      updateFirstPersonRig(this.fpRig, {
+        melee: this.myMeleeWeapon,
+        weaponMode: this.input.weaponMode,
+        bowDrawing: this.bowDrawing,
+        bowCharge: this.bowCharge,
+        overhold: this.bowOverhold,
+        ammo: this.myAmmo,
+        blocking: this.myBlocking,
+        hasShield: this.myHasShield,
+        moving
+      }, dt);
+    } else {
+      this.fpRig.visible = false;
+      const thirdTarget = new THREE.Vector3(this.net.localPos.x, this.net.localPos.y + 1.35, this.net.localPos.z);
+      const idealDist = 4.6;
+      const camDir = new THREE.Vector3(
+        Math.sin(this.input.yaw) * Math.cos(this.input.pitch),
+        -Math.sin(this.input.pitch),
+        Math.cos(this.input.yaw) * Math.cos(this.input.pitch)
+      ).normalize();
+      let dist = idealDist;
+      this.raycaster.set(thirdTarget, camDir);
+      this.raycaster.far = idealDist;
+      const hits = this.raycaster.intersectObjects(this.colliderMeshes, false);
+      if (hits.length > 0) dist = Math.max(1.1, hits[0].distance - 0.35);
+      const desiredPos = thirdTarget.clone().addScaledVector(camDir, dist);
+      this.camera.position.lerp(desiredPos, Math.min(1, dt * 16));
+      this.camera.position.x += shakeX;
+      this.camera.position.y += shakeY;
+      this.camera.lookAt(thirdTarget);
+    }
+
+    // Скайбокс всегда привязан к камере
+    this.skybox.position.copy(this.camera.position);
+
+    // Основной лунный свет + задний контровой rim light следуют за игроком
+    this.moonLight.position.set(target.x + 20, 38, target.z + 24);
     this.moonLight.target.position.copy(target);
+    this.rimLight.position.set(target.x - 18, 16, target.z - 22);
+    this.rimLight.target.position.copy(target);
+
+    // Проекция луны на экран для God-Rays шейдера
+    const moonWorld = this.camera.position.clone().addScaledVector(this.skybox.material.uniforms.uMoonDir.value, 90);
+    moonWorld.project(this.camera);
+    this.postPass.uniforms.uMoonScreen.value.set(moonWorld.x * 0.5 + 0.5, moonWorld.y * 0.5 + 0.5);
 
     if (this.map) {
       const sorted = [...this.map.torches]
@@ -617,12 +1087,25 @@ class GameClient {
         .sort((a, b) => a.d - b.d)
         .slice(0, this.torchLights.length);
 
-      const flicker = 11 + Math.sin(performance.now() * 0.015) * 1.5;
+      const tNow = performance.now() * 0.014;
       sorted.forEach((item, idx) => {
         const l = this.torchLights[idx];
         l.position.set(item.t.x, item.t.y + 0.3, item.t.z);
-        l.intensity = flicker;
+        l.intensity = 12 + Math.sin(tNow + idx * 1.7) * 1.8;
+        if (Math.random() < 0.04 && item.d < 22) {
+          this.particles.emit(item.t.x, item.t.y + 0.25, item.t.z, 1, 0xff9933, 0.8, -1.5, 0.65);
+        }
       });
+
+      // Атмосферный пепел/пыль вокруг камеры
+      if (Math.random() < 0.2) {
+        this.particles.emit(
+          target.x + (Math.random() - 0.5) * 18,
+          target.y + 2.5 + Math.random() * 3,
+          target.z + (Math.random() - 0.5) * 18,
+          1, 0x7c8694, 0.4, 0.6, 1.8
+        );
+      }
     }
 
     const fwd = new THREE.Vector3();
@@ -630,36 +1113,69 @@ class GameClient {
     this.audio.updateListener(this.camera.position, fwd);
   }
 
+  _checkAdaptiveQuality(now) {
+    this.fpsFrames++;
+    if (now - this.fpsTime < 1000) return;
+    this.currentFps = this.fpsFrames;
+    this.fpsFrames = 0;
+    this.fpsTime = now;
+    document.getElementById('fps-display').textContent = `${this.currentFps} FPS`;
+
+    // WHY: Плавный пошаговый даунгрейд (ULTRA -> HIGH -> MEDIUM -> LOW) только при стабильной просадке < 50 FPS 3 сек подряд
+    if (this.playing && this.currentFps < 50) {
+      this.lowFpsStreak++;
+      if (this.lowFpsStreak >= 3) {
+        this.lowFpsStreak = 0;
+        const idx = PRESET_ORDER.indexOf(this.qualityName);
+        if (idx >= 0 && idx < PRESET_ORDER.length - 1) {
+          this.applyQualityPreset(PRESET_ORDER[idx + 1]);
+          this._showBanner(`Качество снижено до ${this.qualityName} для стабильных 60 FPS`);
+        }
+      }
+    } else {
+      this.lowFpsStreak = 0;
+    }
+  }
+
   _loop(now) {
     requestAnimationFrame((t) => this._loop(t));
-    const dt = Math.min(0.05, (now - this.lastFrame) / 1000);
+    const rawDt = Math.min(0.05, (now - this.lastFrame) / 1000);
     this.lastFrame = now;
+    this._checkAdaptiveQuality(now);
 
-    this.fpsFrames++;
-    if (now - this.fpsTime >= 1000) {
-      this.currentFps = this.fpsFrames;
-      this.fpsFrames = 0;
-      this.fpsTime = now;
-      document.getElementById('fps-display').textContent = `${this.currentFps} FPS`;
-      if (this.playing && this.currentFps < CONFIG.GRAPHICS.AUTO_DOWNGRADE_FPS && !this.lowQuality) {
-        this.lowQuality = true;
-        this.renderer.setPixelRatio(1);
-        this.renderer.shadowMap.enabled = false;
-        this.bloomPass.enabled = false;
-      }
+    // Hit-stop замедляет только визуальную симуляцию, не ломая отправку сетевых пакетов
+    let visDt = rawDt;
+    if (this.hitStopTimer > 0) {
+      this.hitStopTimer -= rawDt;
+      visDt = rawDt * 0.15;
     }
+
+    const elapsed = now * 0.001;
+    this.skybox.material.uniforms.uTime.value = elapsed;
+    this.postPass.uniforms.uTime.value = elapsed;
 
     if (this.playing) {
       const sample = this.input.sample();
-      this.net.sendInput(sample, dt);
+      this.net.sendInput(sample, rawDt);
       const interp = this.net.getInterpolatedState();
-      if (interp) this._syncSceneFromInterp(interp, dt);
-      this._updateCameraAndLights(dt);
+      if (interp) this._syncSceneFromInterp(interp, visDt);
+      this._updateBowAndReticle(visDt);
+      this._updateCameraAndLights(visDt);
+    } else if (this.menuGroup) {
+      // Кинематографичный облёт деревни на фоне главного меню
+      this.menuOrbitAngle += rawDt * 0.14;
+      this.camera.position.set(Math.cos(this.menuOrbitAngle) * 11, 4.8, Math.sin(this.menuOrbitAngle) * 11);
+      this.camera.lookAt(0, 1.5, 0);
+      this.skybox.position.copy(this.camera.position);
     }
 
-    this.particles.update(dt);
-    this.damageFlash = Math.max(0, this.damageFlash - dt * 2.2);
-    this.postPass.uniforms.damage.value = this.damageFlash;
+    this.corpses.update(visDt);
+    this.bloodPool.update(visDt);
+    this.particles.update(visDt);
+
+    this.damageFlash = Math.max(0, this.damageFlash - rawDt * 2.0);
+    this.postPass.uniforms.uDamage.value = this.damageFlash;
+    this.postPass.uniforms.uLowHp.value = this.lowHpFactor;
     this.composer.render();
   }
 }

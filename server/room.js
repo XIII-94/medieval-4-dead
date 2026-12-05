@@ -205,7 +205,7 @@ export class GameRoom {
     if (p.grabbedBy) return;
 
     if (action.type === 'melee' && p.state === 'alive') this._performMelee(p, action.dir);
-    else if (action.type === 'ranged') this._performRanged(p, action.origin, action.dir, action.clientTime);
+    else if (action.type === 'ranged') this._performRanged(p, action.origin, action.dir, action.clientTime, action.charge, action.spreadMult);
     else if (action.type === 'throw' && p.state === 'alive') this._performThrow(p, action.slot, action.origin, action.dir);
     else if (action.type === 'medkit' && p.state === 'alive') this._useMedkit(p);
     else if (action.type === 'interact' && p.state === 'alive') this._performInteract(p);
@@ -254,22 +254,27 @@ export class GameRoom {
     }
   }
 
-  _performRanged(p, originArr, dirArr, clientTime) {
+  _performRanged(p, originArr, dirArr, clientTime, chargeRaw = 1, spreadMultRaw = 1) {
     if (p.attackCd > 0 || p.ammo <= 0) return;
     const w = CONFIG.RANGED_WEAPONS[p.ranged] || CONFIG.RANGED_WEAPONS.bow;
     const c = CONFIG.CLASSES[p.cls];
+    const charge = w.bowDraw ? clamp(Number(chargeRaw) || 0.25, 0.2, 1.0) : 1.0;
+    const spreadMult = w.bowDraw ? clamp(Number(spreadMultRaw) || 1.0, 0.8, 12.0) : 1.0;
+
     p.ammo -= 1;
     p.attackCd = w.cooldown * c.rangedReloadMult;
     this.director.addNoise(w.noise);
 
-    const origin = { x: p.x, y: p.y + 0.55, z: p.z };
+    const origin = { x: p.x, y: p.y + 0.62, z: p.z };
     const len = Math.hypot(dirArr[0], dirArr[1], dirArr[2]) || 1;
-    const spread = w.spread;
+    const spread = w.spread * spreadMult;
     const dir = {
       x: dirArr[0] / len + (Math.random() - 0.5) * spread,
       y: dirArr[1] / len + (Math.random() - 0.5) * spread,
       z: dirArr[2] / len + (Math.random() - 0.5) * spread
     };
+    const speedScale = w.bowDraw ? (0.42 + 0.58 * charge) : 1.0;
+    const dmgScale = w.bowDraw ? (0.45 + 0.65 * charge) : 1.0;
 
     this.broadcastEvent({ kind: 'shot', weapon: p.ranged, x: origin.x, y: origin.y, z: origin.z, dx: dir.x, dy: dir.y, dz: dir.z });
 
@@ -306,8 +311,8 @@ export class GameRoom {
       this.projectiles.set(id, {
         id, kind: p.ranged, ownerId: p.id, ownerCls: p.cls, fromZombie: false,
         x: origin.x, y: origin.y, z: origin.z,
-        vx: dir.x * w.speed, vy: dir.y * w.speed, vz: dir.z * w.speed,
-        gravity: w.gravity, damage: w.damage, fire: !!w.fire, stun: w.stun || 0, ttl: 4.0
+        vx: dir.x * w.speed * speedScale, vy: dir.y * w.speed * speedScale, vz: dir.z * w.speed * speedScale,
+        gravity: w.gravity, damage: Math.round(w.damage * dmgScale), dmgScale, fire: !!w.fire, stun: w.stun || 0, ttl: 4.5
       });
     }
   }
@@ -815,7 +820,7 @@ export class GameRoom {
             if (dist3D(nx, ny, nz, z.x, z.y + 0.4, z.z) < z.radius + 0.45) {
               const dmg = pr.isThrowable
                 ? pr.damage
-                : calcRangedDamage(pr.kind, pr.ownerCls, CONFIG.ZOMBIES[z.type].armor, ny > z.y + 0.55);
+                : Math.round(calcRangedDamage(pr.kind, pr.ownerCls, CONFIG.ZOMBIES[z.type].armor, ny > z.y + 0.55) * (pr.dmgScale || 1));
               this._damageZombie(z, dmg, pr.ownerId);
               if (pr.fire) z.burning = CONFIG.SURVIVAL.FIRE_DURATION;
               if (pr.stun) z.stunned = Math.max(z.stunned, pr.stun);
@@ -959,7 +964,9 @@ export class GameRoom {
         };
       }),
       projectiles: [...this.projectiles.values()].map((pr) => ({
-        id: pr.id, kind: pr.kind, x: +pr.x.toFixed(2), y: +pr.y.toFixed(2), z: +pr.z.toFixed(2)
+        id: pr.id, kind: pr.kind,
+        x: +pr.x.toFixed(2), y: +pr.y.toFixed(2), z: +pr.z.toFixed(2),
+        vx: +pr.vx.toFixed(1), vy: +pr.vy.toFixed(1), vz: +pr.vz.toFixed(1)
       })),
       fires: [...this.fires.values()].map((f) => ({
         id: f.id, x: +f.x.toFixed(2), y: f.y, z: +f.z.toFixed(2), r: f.r, burning: f.burning

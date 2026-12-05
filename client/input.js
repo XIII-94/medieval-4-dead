@@ -1,7 +1,8 @@
 export class InputManager {
-  constructor(canvas, onAction) {
+  constructor(canvas, onAction, onBowEvent = null) {
     this.canvas = canvas;
     this.onAction = onAction;
+    this.onBowEvent = onBowEvent;
     this.keys = new Set();
     this.yaw = Math.PI;
     this.pitch = -0.18;
@@ -9,11 +10,41 @@ export class InputManager {
     this.blockHeld = false;
     this.rollQueued = false;
     this.jumpQueued = false;
+    this.weaponMode = 'melee'; // 'melee' | 'ranged' (переключение на Q)
+    this.bowHeld = false;
     this.joyVec = { x: 0, y: 0 };
     this.isTouch = 'ontouchstart' in window || navigator.maxTouchPoints > 0;
 
     this._bindDesktop();
     if (this.isTouch) this._bindMobile();
+  }
+
+  setWeaponMode(mode) {
+    this.weaponMode = mode;
+    document.getElementById('slot-box-melee')?.classList.toggle('active', mode === 'melee');
+    document.getElementById('slot-box-ranged')?.classList.toggle('active', mode === 'ranged');
+    if (this.bowHeld) {
+      this.bowHeld = false;
+      this.onBowEvent?.('cancel');
+    }
+  }
+
+  _startBowDraw() {
+    if (this.bowHeld) return;
+    this.bowHeld = true;
+    this.onBowEvent?.('start');
+  }
+
+  _releaseBowDraw() {
+    if (!this.bowHeld) return;
+    this.bowHeld = false;
+    this.onBowEvent?.('release');
+  }
+
+  _cancelBowDraw() {
+    if (!this.bowHeld) return;
+    this.bowHeld = false;
+    this.onBowEvent?.('cancel');
   }
 
   _bindDesktop() {
@@ -24,6 +55,7 @@ export class InputManager {
     });
     document.addEventListener('pointerlockchange', () => {
       this.pointerLocked = document.pointerLockElement === this.canvas;
+      if (!this.pointerLocked) this._cancelBowDraw();
     });
     document.addEventListener('mousemove', (e) => {
       if (!this.pointerLocked) return;
@@ -32,23 +64,39 @@ export class InputManager {
     });
     window.addEventListener('keydown', (e) => {
       if (document.activeElement?.tagName === 'INPUT') return;
+      if (e.repeat && e.code === 'KeyF') return;
       this.keys.add(e.code);
       if (e.code === 'Space') this.jumpQueued = true;
       if (e.code === 'ControlLeft' || e.code === 'KeyC') this.rollQueued = true;
-      if (e.code === 'KeyF') this.onAction('ranged');
+      if (e.code === 'KeyQ') this.setWeaponMode(this.weaponMode === 'melee' ? 'ranged' : 'melee');
+      if (e.code === 'KeyV') this.onAction('toggle_cam');
+      if (e.code === 'KeyF') this._startBowDraw();
       if (e.code === 'KeyE') this.onAction('interact');
       if (e.code === 'Digit1') this.onAction('throw', 1);
       if (e.code === 'Digit2') this.onAction('throw', 2);
       if (e.code === 'Digit3') this.onAction('throw', 3);
       if (e.code === 'Digit4') this.onAction('medkit');
     });
-    window.addEventListener('keyup', (e) => this.keys.delete(e.code));
+    window.addEventListener('keyup', (e) => {
+      this.keys.delete(e.code);
+      if (e.code === 'KeyF') this._releaseBowDraw();
+    });
     window.addEventListener('mousedown', (e) => {
       if (!this.pointerLocked) return;
-      if (e.button === 0) this.onAction('melee');
-      if (e.button === 2) this.blockHeld = true;
+      if (e.button === 0) {
+        if (this.weaponMode === 'ranged') this._startBowDraw();
+        else this.onAction('melee');
+      }
+      if (e.button === 2) {
+        if (this.bowHeld) {
+          this._cancelBowDraw(); // ПКМ отменяет натяжение лука как в Mount & Blade
+        } else {
+          this.blockHeld = true;
+        }
+      }
     });
     window.addEventListener('mouseup', (e) => {
+      if (e.button === 0 && this.weaponMode === 'ranged') this._releaseBowDraw();
       if (e.button === 2) this.blockHeld = false;
     });
     window.addEventListener('contextmenu', (e) => e.preventDefault());
@@ -102,7 +150,8 @@ export class InputManager {
     });
 
     document.getElementById('m-melee').addEventListener('touchstart', () => this.onAction('melee'));
-    document.getElementById('m-ranged').addEventListener('touchstart', () => this.onAction('ranged'));
+    document.getElementById('m-ranged').addEventListener('touchstart', () => this._startBowDraw());
+    document.getElementById('m-ranged').addEventListener('touchend', () => this._releaseBowDraw());
     document.getElementById('m-roll').addEventListener('touchstart', () => { this.rollQueued = true; });
     document.getElementById('m-interact').addEventListener('touchstart', () => this.onAction('interact'));
   }
@@ -116,7 +165,7 @@ export class InputManager {
     }
     const out = {
       moveX: mx, moveZ: mz, yaw: this.yaw, pitch: this.pitch,
-      jump: this.jumpQueued, sprint: this.keys.has('ShiftLeft'),
+      jump: this.jumpQueued, sprint: this.keys.has('ShiftLeft') && !this.bowHeld,
       roll: this.rollQueued, block: this.blockHeld, interact: this.keys.has('KeyE')
     };
     this.jumpQueued = false;

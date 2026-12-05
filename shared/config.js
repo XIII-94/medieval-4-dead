@@ -126,11 +126,11 @@ export const CONFIG = {
     spear: { name: 'Копьё', damage: 32, cooldown: 0.46, range: 3.6, arc: 0.65, stamina: 13, armorPen: 0.35, knockback: 4.0, noise: 6 }
   },
   RANGED_WEAPONS: {
-    bow: { name: 'Лук', damage: 44, cooldown: 0.65, reloadTime: 1.1, magSize: 1, ammoMax: 32, spread: 0.015, speed: 38, gravity: 9.8, hitscan: false, armorPen: 0.2, noise: 8, fire: false },
+    bow: { name: 'Лук', damage: 56, cooldown: 0.45, reloadTime: 0.9, magSize: 1, ammoMax: 36, spread: 0.012, maxSpread: 0.14, speed: 46, gravity: 11.5, hitscan: false, armorPen: 0.22, noise: 8, fire: false, bowDraw: true, drawTime: 0.95, overholdTime: 2.2 },
     crossbow: { name: 'Арбалет', damage: 72, cooldown: 1.15, reloadTime: 1.4, magSize: 1, ammoMax: 24, spread: 0.006, speed: 90, gravity: 0, hitscan: true, armorPen: 0.45, noise: 22, fire: false },
     sling: { name: 'Праща', damage: 28, cooldown: 0.48, reloadTime: 0.8, magSize: 1, ammoMax: 45, spread: 0.03, speed: 30, gravity: 13.5, hitscan: false, armorPen: 0.1, noise: 7, fire: false, stun: 0.6 },
     throwing_axe: { name: 'Метат. топорик', damage: 52, cooldown: 0.58, reloadTime: 1.0, magSize: 1, ammoMax: 16, spread: 0.02, speed: 26, gravity: 15.0, hitscan: false, armorPen: 0.3, noise: 9, fire: false },
-    fire_arrow: { name: 'Огненная стрела', damage: 40, cooldown: 0.78, reloadTime: 1.2, magSize: 1, ammoMax: 14, spread: 0.018, speed: 34, gravity: 10.5, hitscan: false, armorPen: 0.2, noise: 14, fire: true }
+    fire_arrow: { name: 'Огненная стрела', damage: 48, cooldown: 0.55, reloadTime: 1.0, magSize: 1, ammoMax: 16, spread: 0.016, maxSpread: 0.15, speed: 40, gravity: 12.0, hitscan: false, armorPen: 0.2, noise: 14, fire: true, bowDraw: true, drawTime: 1.05, overholdTime: 2.0 }
   },
   THROWABLES: {
     torch: { name: 'Факел', speed: 18, gravity: 15, radius: 2.6, damage: 22, fire: true, noise: 14 },
@@ -180,6 +180,12 @@ export const CONFIG = {
     MAX_ACTIVE_TORCH_LIGHTS: 8,
     AUTO_DOWNGRADE_FPS: 38,
     BLOOD_DECAL_POOL: 180,
-    PARTICLE_POOL: 420
+    PARTICLE_POOL: 420,
+    PRESETS: {
+      LOW:    { dpr: 1.0,  shadows: false, shadowSize: 512,  ssao: false, bloom: false, dof: false, grain: 0.0,   godRays: 0.0 },
+      MEDIUM: { dpr: 1.25, shadows: true,  shadowSize: 1024, ssao: false, bloom: true,  dof: false, grain: 0.02,  godRays: 0.12 },
+      HIGH:   { dpr: 1.5,  shadows: true,  shadowSize: 1024, ssao: true,  bloom: true,  dof: true,  grain: 0.03,  godRays: 0.2 },
+      ULTRA:  { dpr: 2.0,  shadows: true,  shadowSize: 2048, ssao: true,  bloom: true,  dof: true,  grain: 0.035, godRays: 0.28 }
+    }
   }
 };

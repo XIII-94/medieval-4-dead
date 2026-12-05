@@ -4,6 +4,8 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <title>Medieval 4 Dead — Co-op Survival</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link href="https://fonts.googleapis.com/css2?family=Cinzel:wght@600;800&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="/styles.css" />
   <script type="importmap">
   {
@@ -60,6 +62,17 @@
           <button id="btn-start" class="btn primary hidden">Начать поход</button>
         </div>
       </div>
+      <div class="settings-bar">
+        <label>Графика:
+          <select id="quality-select">
+            <option value="LOW">LOW</option>
+            <option value="MEDIUM">MEDIUM</option>
+            <option value="HIGH" selected>HIGH</option>
+            <option value="ULTRA">ULTRA</option>
+          </select>
+        </label>
+        <label>Звук: <input id="volume-slider" type="range" min="0" max="1" step="0.05" value="0.75" /></label>
+      </div>
     </div>
   </div>
 
@@ -72,9 +85,17 @@
     </div>
 
     <div id="banner-alert" class="hidden"></div>
+    <div id="kill-feed"></div>
+    <div id="damage-layer"></div>
     <div id="team-panel"></div>
     <canvas id="minimap" width="150" height="150"></canvas>
-    <div id="crosshair">+</div>
+    <div id="crosshair">
+      <div class="ret-tick ret-t"></div>
+      <div class="ret-tick ret-b"></div>
+      <div class="ret-tick ret-l"></div>
+      <div class="ret-tick ret-r"></div>
+      <div class="ret-dot"></div>
+    </div>
     <div id="interact-hint" class="hidden">[E] Взаимодействовать / Поднять союзника</div>
 
     <div id="chat-box">
@@ -88,8 +109,8 @@
         <div class="bar stam"><div id="stam-fill"></div></div>
       </div>
       <div id="slots">
-        <div class="slot active" data-slot="melee"><b>ЛКМ</b><span id="slot-melee">Меч</span></div>
-        <div class="slot" data-slot="ranged"><b>F / ПКМ</b><span id="slot-ranged">Лук (32)</span></div>
+        <div class="slot active" id="slot-box-melee" data-slot="melee"><b>Q · ЛКМ</b><span id="slot-melee">Меч</span></div>
+        <div class="slot" id="slot-box-ranged" data-slot="ranged"><b>Q · Зажми F/ЛКМ</b><span id="slot-ranged">Лук (36)</span></div>
         <div class="slot" data-slot="1"><b>1</b><span id="slot-1">Факел (2)</span></div>
         <div class="slot" data-slot="2"><b>2</b><span id="slot-2">Масло (1)</span></div>
         <div class="slot" data-slot="3"><b>3</b><span id="slot-3">Камень (2)</span></div>
