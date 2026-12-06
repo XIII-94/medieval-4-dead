@@ -1227,13 +1227,17 @@ class GameClient {
       while (dyaw < -Math.PI) dyaw += Math.PI * 2;
       mesh.rotation.y += dyaw * Math.min(1, dt * 12);
       const dist2 = mesh.position.distanceToSquared(this.camera.position);
-      const qLabel = this.quality?.ladder?.[this.quality.level]?.label || this.qualityName || 'HIGH';
+      const rawLabel = this.quality?.ladder?.[this.quality.level]?.label || this.qualityName || 'HIGH';
+      const qLabel = String(rawLabel).toUpperCase();
       const lod = LOD_DIST[qLabel] || LOD_DIST.HIGH;
       const lodSimple = dist2 > lod.detail * lod.detail;
       const showDetail = dist2 <= lod.mid * lod.mid;
       const details = mesh.userData.rig?.detailObjects;
       if (details) {
-        for (let di = 0; di < details.length; di++) details[di].visible = showDetail;
+        for (let di = 0; di < details.length; di++) {
+          const d = details[di];
+          d.visible = showDetail && !d.userData.amputated;
+        }
       }
       animateCharacter(mesh, { hp: zNext.hp, maxHp: zNext.maxHp, stunned: zNext.stunned, lodSimple }, dt, this.camera.position);
       if (zNext.burning && Math.random() < 0.25) {

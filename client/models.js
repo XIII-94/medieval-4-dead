@@ -102,6 +102,12 @@ function makeLimb(upperLen, lowerLen, thick, mat, taper = 0.85) {
 // WHY: Spring-цепочка для плаща/юбки (Пакет 3.1) создаёт вторичное движение при беге и поворотах за 0 полигонов
 function animateCloth(cloth, dt, angularVel) {
   const s = cloth.state;
+  if (Math.abs(angularVel) < 0.001 && Math.abs(s.angle) < 0.005 && Math.abs(s.vel) < 0.005) {
+    s.angle = 0; s.vel = 0; s.ax = 0; s.velX = 0;
+    cloth.bone.rotation.z = 0;
+    cloth.bone.rotation.x = 0.14;
+    return;
+  }
   const stiffness = 42;
   const damping = 8;
   s.vel += (-stiffness * s.angle - damping * s.vel) * dt;
@@ -354,7 +360,7 @@ export function createPlayerMesh(cls) {
   group.userData.rig = {
     root, torso, head, armL, armR, legL, legR, weaponMount, shieldMount,
     helmet, cape: { bone: capePivot, state: { angle: 0, vel: 0, ax: 0, velX: 0 } },
-    skinMat: tunicMat, flashMeshes: [chest, skull], detailObjects, baseTorsoY,
+    skinMat: tunicMat, flashMeshes: [chest, skull], detailObjects, baseTorsoY, baseTorsoScaleY: torso.scale.y,
     currentWeapon: cfg.startMelee,
     walkPhase: 0, swingPhase: 0, swingActive: false,
     hurtT: 0, flinchSign: 1, flinch: null, flashState: null,
@@ -401,6 +407,17 @@ export function triggerFlinch(mesh, amount = 1.0, opts = {}) {
   }
 }
 
+// WHY: rig — единый контейнер костей и runtime-состояния.
+// Кости:          root, torso, head, armL, armR, legL, legR
+// Крепления:      weaponMount, shieldMount
+// UI над головой: hpBar, hpFill
+// Анимация:       walkPhase, swingPhase, swingActive,
+//                 baseTorsoY, baseTorsoScaleY, baseLeanOffset
+// Вариативность:  skinMat, eyeMat, eyes, helmet, skirt, variationSeed
+// Secondary:      cape { bone, state }
+// Реакции:        flinch { t, dur, mag, dir },
+//                 flashState { t, dur, active }, flashMeshes
+// LOD:            detailObjects (userData.layer === 'detail')
 export function createZombieMesh(type) {
   const group = new THREE.Group();
   const root = new THREE.Group();
@@ -524,8 +541,8 @@ export function createZombieMesh(type) {
   // Пакет 1.2: 12% шанс потери предплечья (5% у тяжёлых)
   if (type === 'peasant' && Math.random() < 0.12) {
     const limb = Math.random() < 0.5 ? armL : armR;
-    limb.lower.visible = false;
-    limb.joint.visible = false;
+    if (limb.lower) { limb.lower.visible = false; limb.lower.userData.amputated = true; }
+    if (limb.joint) { limb.joint.visible = false; limb.joint.userData.amputated = true; }
   }
 
   // Пакет 2.1: Сегментированные ноги зомби
@@ -554,13 +571,16 @@ export function createZombieMesh(type) {
   group.scale.setScalar(heightScale);
   const baseLeanOffset = (seed - 0.5) * 0.3;
 
-  const flashMeshes = isSkeleton ? [skull] : [chest, skull, armL.upper, armR.upper];
+  // WHY: У скелета-лучника рёбра и позвоночник используют SHARED_MATS.bone (без текстуры), поэтому своп на hitFlash безопасен
+  const flashMeshes = isSkeleton ? [skull, ...chest.children] : [chest, skull, armL.upper, armR.upper];
+  // WHY: Глаза — главный маркер «враг», явно страхуем их от попадания в detailObjects для LOD
+  const safeDetails = detailObjects.filter((o) => o !== eyeL && o !== eyeR);
 
   group.userData.rig = {
     root, torso, head, armL, armR, legL, legR, hpBar, hpFill,
     eyeMat, eyes: [eyeL, eyeR], skinMat, helmet, skirt,
     cape: skirt ? { bone: skirt, state: { angle: 0, vel: 0, ax: 0, velX: 0 } } : null,
-    flashMeshes, detailObjects, baseTorsoY, baseLeanOffset,
+    flashMeshes, detailObjects: safeDetails, baseTorsoY, baseTorsoScaleY: torso.scale.y, baseLeanOffset,
     isZombie: true, type, scale,
     walkPhase: Math.random() * Math.PI * 2,
     swingPhase: 0, swingActive: false,
@@ -658,7 +678,7 @@ export function animateCharacter(mesh, state, dt, cameraPos = null, onStep = nul
     ? Math.sin(nowSec * 0.56) * 0.008 + Math.sin(nowSec * 7.0) * 0.003
     : Math.sin(nowSec * 1.4) * 0.008;
   rig.torso.position.y = rig.baseTorsoY + breath;
-  rig.torso.scale.y = 1 + breath * 0.5;
+  rig.torso.scale.y = (rig.baseTorsoScaleY ?? 1) + breath * 0.5;
 
   const baseRootY = -0.22 * (rig.scale || 1);
   const bob = rig.weights.move * Math.abs(curSin) * 0.085;
@@ -701,11 +721,12 @@ export function animateCharacter(mesh, state, dt, cameraPos = null, onStep = nul
   }
 
   // Пакет 3.1: Spring-анимация плаща / юбки (пропускается на дальнем LOD)
-  const lastYaw = mesh.userData._lastYaw ?? mesh.rotation.y;
-  let dyaw = mesh.rotation.y - lastYaw;
-  while (dyaw > Math.PI) dyaw -= Math.PI * 2;
-  while (dyaw < -Math.PI) dyaw += Math.PI * 2;
-  mesh.userData._lastYaw = mesh.rotation.y;
+  const yaw = mesh.rotation.y;
+  if (mesh.userData._lastYaw === undefined) mesh.userData._lastYaw = yaw;
+  let dyaw = yaw - mesh.userData._lastYaw;
+  if (dyaw > Math.PI) dyaw -= Math.PI * 2;
+  if (dyaw < -Math.PI) dyaw += Math.PI * 2;
+  mesh.userData._lastYaw = yaw;
   if (rig.cape && !state.lodSimple) {
     animateCloth(rig.cape, dt, dyaw / Math.max(dt, 0.008));
   }
