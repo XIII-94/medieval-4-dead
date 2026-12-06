@@ -57,6 +57,9 @@ const LOD_DIST = {
   LOW:    { detail: 5,  mid: 12, silhouette: 25 }
 };
 
+// WHY: Переиспользуемый вектор цели look-at для зомби исключает аллокации в _syncSceneFromInterp
+const _tmpLookAt = new THREE.Vector3();
+
 const SHADOW_BOUNDS = {
   ULTRA:  { d: 34, far: 110 },
   HIGH:   { d: 24, far: 90 },
@@ -267,6 +270,8 @@ class GameClient {
       this.camera = new THREE.PerspectiveCamera(74, window.innerWidth / window.innerHeight, 0.08, 160);
       this.camera.rotation.order = 'YXZ';
       this.fpRig = createFirstPersonRig();
+      // WHY: Скрываем оружие от 1-го лица на экране лобби, пока не начался матч
+      this.fpRig.visible = false;
       this.camera.add(this.fpRig);
       this.scene.add(this.camera);
 
@@ -283,10 +288,10 @@ class GameClient {
       this._initTrajectoryLine();
 
       // Освещение: полусферический + основной лунный свет + холодный rim light сзади для силуэта
-      const hemi = new THREE.HemisphereLight(0x88aad4, 0x3b3026, 1.18);
+      const hemi = new THREE.HemisphereLight(0x94b6df, 0x4a3d30, 1.42);
       this.scene.add(hemi);
 
-      this.moonLight = new THREE.DirectionalLight(0xa8c8f0, 1.75);
+      this.moonLight = new THREE.DirectionalLight(0xb2d0f5, 2.0);
       this.moonLight.castShadow = true;
       // WHY: shadow.bias + normalBias устраняют shadow acne на low-poly гранях без отрыва теней (peter-panning)
       this.moonLight.shadow.bias = -0.0004;
@@ -691,8 +696,8 @@ class GameClient {
         this.scene.add(bridge);
         this.drawbridgeMesh = { mesh: bridge, base: inter };
 
-        const lever = new THREE.Mesh(new THREE.BoxGeometry(0.4, 1.4, 0.4), this.mats.fire);
-        lever.position.set(inter.leverX, 0.7, inter.leverZ);
+        const lever = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.12, 1.25, 6), this.mats.metal);
+        lever.position.set(inter.leverX, 0.62, inter.leverZ);
         this.scene.add(lever);
         this.decorMeshes.push(lever);
       } else if (inter.kind === 'safe_room_gate') {
@@ -703,8 +708,8 @@ class GameClient {
         // Наковальня Кузницы с тлеющими углями внутри Safe Room
         const anvil = new THREE.Mesh(new THREE.BoxGeometry(1.1, 0.85, 0.6), this.mats.metal);
         anvil.position.set(3.2, 0.42, (inter.z + inter.exitZ) / 2);
-        const coals = new THREE.Mesh(new THREE.BoxGeometry(0.9, 0.18, 0.9), this.mats.fire);
-        coals.position.set(3.2, 0.92, (inter.z + inter.exitZ) / 2);
+        const coals = new THREE.Mesh(new THREE.BoxGeometry(0.48, 0.08, 0.36), this.mats.fire);
+        coals.position.set(3.2, 0.88, (inter.z + inter.exitZ) / 2);
         this.scene.add(exitGate, entryGate, anvil, coals);
         this.decorMeshes.push(anvil, coals);
         this.safeGateMeshes.set(inter.id, { exitGate, entryGate, baseY: inter.y });
@@ -1152,6 +1157,53 @@ class GameClient {
     for (const pg of this.activePings) drawMarkerOrArrow(pg.x, pg.z, '#4cc2ff');
   }
 
+  // WHY: map.segments не содержит данных о наклоне, поэтому высоту пола для IK-ног вычисляем локально по сегментам и drawbridge.progress
+  _getGroundY(z, bridgeProgress = 1) {
+    const segs = this.map?.segments;
+    if (!segs || segs.length < 4) return 0;
+    const bridgeSeg = segs[2];
+    const portSeg = segs[3];
+    if (z > bridgeSeg.startZ && z < bridgeSeg.endZ) {
+      return bridgeProgress * 0.25;
+    }
+    if (z > portSeg.startZ) {
+      return Math.max(0, Math.min(0.6, (z - portSeg.startZ) * 0.005));
+    }
+    return 0;
+  }
+
+  // WHY: Поверхностные частицы шагов (2–5 шт.) дают тактильную смену локации, отсекаются за пределами lod.mid
+  _spawnFootstepParticles(x, y, z, surface, sprinting) {
+    const rawLabel = this.quality?.ladder?.[this.quality.level]?.label || this.qualityName || 'HIGH';
+    const lod = LOD_DIST[String(rawLabel).toUpperCase()] || LOD_DIST.HIGH;
+    const dx = x - this.camera.position.x;
+    const dy = y - this.camera.position.y;
+    const dz = z - this.camera.position.z;
+    if (dx * dx + dy * dy + dz * dz > lod.mid * lod.mid) return;
+
+    const n = sprinting ? 5 : 2;
+    switch (surface) {
+      case 'dirt':
+        this.particles.dust(x, y + 0.05, z, { count: n, color: 0x6a5030 });
+        break;
+      case 'grass':
+        this.particles.emit(x, y + 0.08, z, n, 0x4a7a35, 1.2, -0.5, 0.4);
+        break;
+      case 'wood':
+        this.particles.emit(x, y + 0.05, z, n, 0xb08050, 0.9, -0.3, 0.35);
+        if (Math.random() < 0.3) {
+          this.particles.spark(x, y + 0.1, z, { count: 1, color: 0x8a6038, speed: 1.2, life: 0.3 });
+        }
+        break;
+      case 'stone':
+        this.particles.dust(x, y + 0.03, z, { count: n, color: 0x888888 });
+        if (sprinting && Math.random() < 0.4) {
+          this.particles.spark(x, y + 0.05, z, { count: 1, color: 0xaaaaaa, speed: 1.5, life: 0.2 });
+        }
+        break;
+    }
+  }
+
   _syncSceneFromInterp(interp, dt) {
     const { prev, next, alpha } = interp;
     const lerp = (a, b) => a + (b - a) * alpha;
@@ -1167,6 +1219,12 @@ class GameClient {
       this._frustumT = 0;
     }
 
+    const rawQLabel = this.quality?.ladder?.[this.quality.level]?.label || this.qualityName || 'HIGH';
+    const lodCfg = LOD_DIST[String(rawQLabel).toUpperCase()] || LOD_DIST.HIGH;
+    const bridgeInter = next.interactives?.find((i) => i.kind === 'drawbridge');
+    const bridgeProgress = bridgeInter ? bridgeInter.progress : 1;
+    this.drawbridgeProgress = bridgeProgress;
+
     const activeP = new Set();
     for (const pNext of next.players) {
       activeP.add(pNext.id);
@@ -1180,24 +1238,42 @@ class GameClient {
 
       const isSelf = pNext.id === this.net.selfId;
       if (isSelf) {
-        mesh.position.set(this.net.localPos.x, this.net.localPos.y, this.net.localPos.z);
+        const selfGroundY = this._getGroundY(this.net.localPos.z, this.drawbridgeProgress || 1);
+        // WHY: Поднимаем тело синхронно с камерой, чтобы на подъёме в порт IK-ноги не «растягивали» торс
+        mesh.position.set(this.net.localPos.x, this.net.localPos.y + selfGroundY, this.net.localPos.z);
         mesh.rotation.y = this.input.yaw;
       } else {
         const pPrev = prev.players.find((p) => p.id === pNext.id) || pNext;
-        mesh.position.set(lerp(pPrev.x, pNext.x), lerp(pPrev.y, pNext.y), lerp(pPrev.z, pNext.z));
+        const allyGroundY = (pNext.state === 'alive' && !pNext.rolling) ? this._getGroundY(pNext.z, this.drawbridgeProgress || 1) : 0;
+        mesh.position.set(lerp(pPrev.x, pNext.x), lerp(pPrev.y, pNext.y) + allyGroundY, lerp(pPrev.z, pNext.z));
         mesh.rotation.y = pNext.yaw;
       }
       mesh.visible = pNext.state !== 'dead' && !(isSelf && this.cameraMode === 'first');
+      const pDist2 = mesh.position.distanceToSquared(this.camera.position);
+      const pNoTrail = pDist2 > lodCfg.mid * lodCfg.mid;
+      if (pNoTrail && mesh.userData.rig?.swingTrail) mesh.userData.rig.swingTrail.visible = false;
+
       animateCharacter(
         mesh,
-        { lifeState: pNext.state, blocking: pNext.blocking, rolling: pNext.rolling, drawing: isSelf && this.bowDrawing ? this.bowCharge : 0 },
+        {
+          lifeState: pNext.state,
+          blocking: pNext.blocking,
+          rolling: pNext.rolling,
+          drawing: isSelf && this.bowDrawing ? this.bowCharge : 0,
+          lookAt: null,
+          groundY: 0,
+          lodNoTrail: pNoTrail
+        },
         dt,
         this.camera.position,
         isSelf ? (sx, sy, sz, isSprint) => {
           const segs = this.map?.segments || [];
           const surf = sz < (segs[0]?.endZ || 110) ? 'dirt' : sz < (segs[1]?.endZ || 234) ? 'grass' : sz < (segs[2]?.endZ || 358) ? 'wood' : 'stone';
           this.audio.playFootstep(sx, sy, sz, surf);
-          if (isSprint) this.particles.dust(sx, 0.12, sz, { count: 3 });
+          // WHY: поверхностные частицы дают мгновенную смену «материала под ногами»
+          if (isSprint || Math.random() < 0.5) {
+            this._spawnFootstepParticles(sx, sy, sz, surf, isSprint);
+          }
         } : null
       );
     }
@@ -1227,19 +1303,48 @@ class GameClient {
       while (dyaw < -Math.PI) dyaw += Math.PI * 2;
       mesh.rotation.y += dyaw * Math.min(1, dt * 12);
       const dist2 = mesh.position.distanceToSquared(this.camera.position);
-      const rawLabel = this.quality?.ladder?.[this.quality.level]?.label || this.qualityName || 'HIGH';
-      const qLabel = String(rawLabel).toUpperCase();
-      const lod = LOD_DIST[qLabel] || LOD_DIST.HIGH;
-      const lodSimple = dist2 > lod.detail * lod.detail;
-      const showDetail = dist2 <= lod.mid * lod.mid;
-      const details = mesh.userData.rig?.detailObjects;
+      const lodSimple = dist2 > lodCfg.detail * lodCfg.detail;
+      const showDetail = dist2 <= lodCfg.mid * lodCfg.mid;
+      const zRig = mesh.userData.rig;
+      const details = zRig?.detailObjects;
       if (details) {
         for (let di = 0; di < details.length; di++) {
           const d = details[di];
           d.visible = showDetail && !d.userData.amputated;
         }
       }
-      animateCharacter(mesh, { hp: zNext.hp, maxHp: zNext.maxHp, stunned: zNext.stunned, lodSimple }, dt, this.camera.position);
+      if (!showDetail && zRig?.swingTrail) zRig.swingTrail.visible = false;
+      // WHY: В коопе зомби должен смотреть на ближайшего живого игрока (свою цель), а не на камеру наблюдателя
+      let nearestPlayer = null;
+      let nearestDist2 = Infinity;
+      for (let pi = 0; pi < next.players.length; pi++) {
+        const pl = next.players[pi];
+        if (pl.state !== 'alive') continue;
+        const pdx = pl.x - zNext.x;
+        const pdz = pl.z - zNext.z;
+        const pd2 = pdx * pdx + pdz * pdz;
+        if (pd2 < nearestDist2) { nearestDist2 = pd2; nearestPlayer = pl; }
+      }
+      let lookAtArg = null;
+      if (nearestPlayer && nearestDist2 < 144) {
+        _tmpLookAt.set(nearestPlayer.x, nearestPlayer.y + 1.5, nearestPlayer.z);
+        lookAtArg = _tmpLookAt;
+      }
+      animateCharacter(
+        mesh,
+        {
+          hp: zNext.hp,
+          maxHp: zNext.maxHp,
+          stunned: zNext.stunned,
+          attackWindup: zNext.attackWindup ?? 0,
+          lookAt: lookAtArg,
+          groundY: zNext.type === 'executioner' ? this._getGroundY(mesh.position.z, bridgeProgress) : undefined,
+          lodSimple,
+          lodNoTrail: !showDetail
+        },
+        dt,
+        this.camera.position
+      );
       if (zNext.burning && Math.random() < 0.25) {
         this.particles.emit(mesh.position.x, mesh.position.y + 0.6, mesh.position.z, 1, 0xff6600, 1.5, -2, 0.4);
       }
@@ -1351,11 +1456,12 @@ class GameClient {
 
     const target = new THREE.Vector3(this.net.localPos.x, this.net.localPos.y + 0.68, this.net.localPos.z);
 
+    const camGroundY = this._getGroundY(this.net.localPos.z, this.drawbridgeProgress || 1);
     if (this.cameraMode === 'first') {
       this.headBobT += dt * (moving ? 10.0 : 1.5);
       const bobY = moving && this.myState === 'alive' ? Math.sin(this.headBobT) * 0.055 : 0;
       const eyeOffset = this.myState === 'downed' ? -0.35 : 0.68;
-      this.camera.position.set(this.net.localPos.x + shakeX, this.net.localPos.y + eyeOffset + bobY + shakeY, this.net.localPos.z + shakeZ);
+      this.camera.position.set(this.net.localPos.x + shakeX, this.net.localPos.y + eyeOffset + camGroundY + bobY + shakeY, this.net.localPos.z + shakeZ);
       this.camera.rotation.set(this.input.pitch + shakeY * 0.25, this.input.yaw + shakeX * 0.25, 0, 'YXZ');
 
       this.fpRig.visible = this.myState !== 'dead';
@@ -1374,7 +1480,7 @@ class GameClient {
       }, dt);
     } else {
       this.fpRig.visible = false;
-      const thirdTarget = new THREE.Vector3(this.net.localPos.x, this.net.localPos.y + 1.35, this.net.localPos.z);
+      const thirdTarget = new THREE.Vector3(this.net.localPos.x, this.net.localPos.y + 1.35 + camGroundY, this.net.localPos.z);
       const idealDist = 4.6;
       const camDir = new THREE.Vector3(
         Math.sin(this.input.yaw) * Math.cos(this.input.pitch),

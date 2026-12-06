@@ -359,7 +359,7 @@ export class GameRoom {
     const id = `proj_${this.nextEntityId++}`;
     this.projectiles.set(id, {
       id, kind, ownerId: p.id, ownerCls: p.cls, fromZombie: false, isThrowable: true,
-      x: p.x, y: p.y + 0.7, z: p.z,
+      x: p.x + (dirArr[0] / len) * 0.85, y: p.y + 0.55, z: p.z + (dirArr[2] / len) * 0.85,
       vx: (dirArr[0] / len) * cfg.speed,
       vy: (dirArr[1] / len) * cfg.speed + 3.2,
       vz: (dirArr[2] / len) * cfg.speed,
@@ -441,19 +441,39 @@ export class GameRoom {
       p.ammo = CONFIG.RANGED_WEAPONS[p.ranged].ammoMax;
       p.cons.medkit = Math.min(2, (p.cons.medkit || 0) + 1);
     }
+    // WHY: Убираем зомби, застрявших за воротами прошлого сегмента, чтобы они не забивали лимит AMBIENT_CAP и не оставляли лес пустым
+    if (seg) {
+      for (const [zid, z] of [...this.zombies.entries()]) {
+        if (z.z < seg.startZ - 6) {
+          this.physics.removeBody(zid);
+          this.zombies.delete(zid);
+        }
+      }
+      this.director.state = 'BUILDUP';
+      this.director.relaxTimer = 0;
+      this.director.ambientTimer = 1.5;
+      this.director._spawnWave(this, seg.startZ + 8, this.checkpointSegment, 5);
+    }
     this.broadcastEvent({ kind: 'checkpoint', segment: this.checkpointSegment });
     this.io.to(this.code).emit(MSG.CHAT_BROADCAST, { sender: 'СИСТЕМА', text: 'Чекпоинт достигнут! Боезапас и здоровье пополнены.' });
   }
 
   _buyUpgrade(p, upgradeId) {
     const up = CONFIG.UPGRADES[upgradeId];
-    if (!up || p.gold < up.cost) return;
-    p.gold -= up.cost;
+    if (!up) return;
+    if (!p.upgradeLevels) p.upgradeLevels = { blade: 0, quiver: 0, vitality: 0 };
+    const lvl = p.upgradeLevels[upgradeId] || 0;
+    // WHY: Лимит 3 уровня и рост цены убирают бесконечную прокачку HP до 400+ и спам в чат
+    if (upgradeId !== 'quiver' && lvl >= 3) return;
+    const cost = Math.round(up.cost * (1 + lvl * 0.6));
+    if (p.gold < cost) return;
+    p.gold -= cost;
+    p.upgradeLevels[upgradeId] = lvl + 1;
     if (upgradeId === 'blade') p.dmgBonus = +(p.dmgBonus + 0.25).toFixed(2);
     else if (upgradeId === 'quiver') p.ammo = Math.round(CONFIG.RANGED_WEAPONS[p.ranged].ammoMax * 1.5);
     else if (upgradeId === 'vitality') { p.maxHp += 30; p.hp = Math.min(p.maxHp, p.hp + 45); }
     this.broadcastEvent({ kind: 'sound', sound: 'heal', x: p.x, y: p.y, z: p.z });
-    this.io.to(this.code).emit(MSG.CHAT_BROADCAST, { sender: 'КУЗНИЦА', text: `${p.name} купил: ${up.name}` });
+    this.io.to(this.code).emit(MSG.CHAT_BROADCAST, { sender: 'КУЗНИЦА', text: `${p.name}: ${up.name} (ур. ${lvl + 1})` });
   }
 
   _detonateBarrel(x, y, z, attackerId) {
@@ -710,6 +730,15 @@ export class GameRoom {
       p.rollTimer = CONFIG.PHYSICS.ROLL_DURATION;
       p.rollCd = CONFIG.PHYSICS.ROLL_COOLDOWN;
       p.stamina -= CONFIG.PHYSICS.ROLL_STAMINA;
+      // WHY: Лёгкое расталкивание ближайших зомби при перекате позволяет вырваться из зажатия в углу
+      for (const z of this.zombies.values()) {
+        const dx = z.x - p.x, dz = z.z - p.z;
+        const d = Math.hypot(dx, dz);
+        if (d > 0.05 && d < 1.9) {
+          const zrb = this.physics.bodies.get(z.id);
+          if (zrb) zrb.applyImpulse({ x: (dx / d) * 6.5, y: 0.6, z: (dz / d) * 6.5 }, true);
+        }
+      }
       this.broadcastEvent({ kind: 'sound', sound: 'step', x: p.x, y: p.y, z: p.z });
     }
 
@@ -1095,7 +1124,9 @@ export class GameRoom {
       zombies: [...this.zombies.values()].map((z) => ({
         id: z.id, type: z.type, x: +z.x.toFixed(2), y: +z.y.toFixed(2), z: +z.z.toFixed(2),
         yaw: +z.yaw.toFixed(2), hp: Math.ceil(z.hp), maxHp: z.maxHp,
-        burning: z.burning > 0, stunned: z.stunned > 0, grabbing: z.grabbingPlayerId
+        burning: z.burning > 0, stunned: z.stunned > 0, grabbing: z.grabbingPlayerId,
+        // WHY: Math.round(x*100)/100 — чистая арифметика без аллокации строк на 20 Гц
+        attackWindup: z.windup > 0 ? Math.round(Math.min(1, 1 - z.windup / 0.36) * 100) / 100 : 0
       })),
       doors: [...this.physics.doors.values()].map((d) => ({
         id: d.id, hp: Math.ceil(d.hp), maxHp: d.maxHp, stage: d.stage,

@@ -18,8 +18,38 @@ const SHARED_MATS = {
   bone: new THREE.MeshStandardMaterial({ color: 0xd8d2c2, roughness: 0.86, metalness: 0.05 }),
   knightArmor: new THREE.MeshStandardMaterial({ color: 0x555d68, roughness: 0.34, metalness: 0.82 }),
   // WHY: Единый flash-материал позволяет подсвечивать конкретного зомби на 60 мс без клонирования материалов на 60+ мобов
-  hitFlash: new THREE.MeshStandardMaterial({ color: 0xffffff, emissive: 0xffffff, emissiveIntensity: 1.4, roughness: 0.4 })
+  hitFlash: new THREE.MeshStandardMaterial({ color: 0xffffff, emissive: 0xffffff, emissiveIntensity: 0.55, roughness: 0.4 })
 };
+
+// WHY: Переиспользуемые временные векторы исключают аллокации (new THREE.Vector3) в горячем цикле animateCharacter
+const _tmpV1 = new THREE.Vector3();
+const _tmpV2 = new THREE.Vector3();
+const _tmpV3 = new THREE.Vector3();
+const _tmpLook = new THREE.Vector3();
+
+// WHY: Один динамический quad-меш на персонажа даёт читаемый след клинка за O(1) без аллокаций и лишних draw calls
+export function createSwingTrail(color = 0xffe0a0) {
+  const geo = new THREE.BufferGeometry();
+  const positions = new Float32Array(4 * 3);
+  const uvs = new Float32Array([0, 0, 0, 1, 1, 0, 1, 1]);
+  geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  geo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+  geo.setIndex([0, 1, 2, 2, 1, 3]);
+  const mat = new THREE.MeshBasicMaterial({
+    color, transparent: true, opacity: 0,
+    depthWrite: false, side: THREE.DoubleSide, blending: THREE.AdditiveBlending
+  });
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.frustumCulled = false;
+  mesh.visible = false;
+  mesh.userData.trailState = {
+    active: false, initialized: false, t: 0, dur: 0.18,
+    baseA: new THREE.Vector3(), baseB: new THREE.Vector3(),
+    tipA: new THREE.Vector3(), tipB: new THREE.Vector3(),
+    fade: 1
+  };
+  return mesh;
+}
 
 // WHY: Палитра из 6 закешированных материалов кожи (Пакет 4.2) даёт вариативность орды без 60+ shader-программ
 const SKIN_PALETTE = [
@@ -357,12 +387,23 @@ export function createPlayerMesh(cls) {
   root.add(legL.root, legR.root);
   root.position.y = -0.22;
 
+  const trailColor = (cfg.startMelee === 'axe' || cfg.startMelee === 'mace') ? 0xff8844 : 0xffe0a0;
+  const swingTrail = createSwingTrail(trailColor);
+  group.add(swingTrail);
+
   group.userData.rig = {
     root, torso, head, armL, armR, legL, legR, weaponMount, shieldMount,
     helmet, cape: { bone: capePivot, state: { angle: 0, vel: 0, ax: 0, velX: 0 } },
+    swingTrail,
+    swingTrailSamples: [
+      { a: new THREE.Vector3(), b: new THREE.Vector3() },
+      { a: new THREE.Vector3(), b: new THREE.Vector3() }
+    ],
+    swingTrailHead: 0,
     skinMat: tunicMat, flashMeshes: [chest, skull], detailObjects, baseTorsoY, baseTorsoScaleY: torso.scale.y,
     currentWeapon: cfg.startMelee,
-    walkPhase: 0, swingPhase: 0, swingActive: false,
+    walkPhase: 0, swingPhase: 0, swingActive: false, swingSpeedMult: 1.0,
+    lookAtYaw: 0, lookAtPitch: 0,
     hurtT: 0, flinchSign: 1, flinch: null, flashState: null,
     rollAngle: 0, prevX: null, prevZ: null,
     weights: { move: 0, run: 0, block: 0, draw: 0, downed: 0 }
@@ -376,13 +417,26 @@ export function updatePlayerWeapon(mesh, weaponId) {
   rig.currentWeapon = weaponId;
   while (rig.weaponMount.children.length > 0) rig.weaponMount.remove(rig.weaponMount.children[0]);
   rig.weaponMount.add(createWeaponModel(weaponId));
+  if (rig.swingTrail) {
+    rig.swingTrail.material.color.setHex(weaponId === 'axe' || weaponId === 'mace' ? 0xff8844 : 0xffe0a0);
+  }
 }
 
-export function triggerMeleeSwing(mesh) {
+export function triggerMeleeSwing(mesh, windup = 0) {
   const rig = mesh?.userData?.rig;
   if (!rig) return;
   rig.swingActive = true;
-  rig.swingPhase = 0.001;
+  // WHY: При windup > 0 удар стартует с фазы замаха и ускоряется, делая выпад после telegraph хлёстким
+  rig.swingPhase = windup > 0 ? Math.max(0.001, Math.min(0.45, windup * 0.45)) : 0.001;
+  rig.swingSpeedMult = windup > 0 ? 1.55 : 1.0;
+  if (rig.swingTrail) {
+    const ts = rig.swingTrail.userData.trailState;
+    ts.active = true;
+    ts.initialized = false;
+    ts.t = 0;
+    rig.swingTrail.visible = true;
+    rig.swingTrail.material.opacity = 0.85;
+  }
 }
 
 // WHY: Обратно совместимый triggerFlinch(mesh, weight, opts): включает 60 мс белый hit-flash + направленный flinch без setTimeout
@@ -398,11 +452,14 @@ export function triggerFlinch(mesh, amount = 1.0, opts = {}) {
   rig.flinch.dir = opts.dir || 'front';
 
   if (rig.flashMeshes && rig.flashMeshes.length > 0) {
-    if (!rig.flashState) rig.flashState = { t: 0, dur: 0.06, active: false };
+    if (!rig.flashState) rig.flashState = { t: 0, dur: 0.06, active: false, _originals: new Map() };
+    if (!rig.flashState._originals) rig.flashState._originals = new Map();
     rig.flashState.t = 0;
     rig.flashState.active = true;
     for (let i = 0; i < rig.flashMeshes.length; i++) {
-      rig.flashMeshes[i].material = SHARED_MATS.hitFlash;
+      const m = rig.flashMeshes[i];
+      if (!rig.flashState._originals.has(m)) rig.flashState._originals.set(m, m.material);
+      m.material = SHARED_MATS.hitFlash;
     }
   }
 }
@@ -535,6 +592,7 @@ export function createZombieMesh(type) {
     axe.position.set(0, -0.26 * scale, -0.1);
     axe.rotation.x = -Math.PI / 2.2;
     armR.joint.add(axe);
+    group.userData._execWeaponMount = axe;
   }
   torso.add(armL.root, armR.root);
 
@@ -571,19 +629,32 @@ export function createZombieMesh(type) {
   group.scale.setScalar(heightScale);
   const baseLeanOffset = (seed - 0.5) * 0.3;
 
-  // WHY: У скелета-лучника рёбра и позвоночник используют SHARED_MATS.bone (без текстуры), поэтому своп на hitFlash безопасен
-  const flashMeshes = isSkeleton ? [skull, ...chest.children] : [chest, skull, armL.upper, armR.upper];
+  // WHY: Фильтруем только реальные Mesh и исключаем hpBar/hpFill, чтобы hit-flash не затрагивал UI и группы
+  const flashMeshes = isSkeleton
+    ? [skull, ...(chest.isMesh ? [chest] : []), ...chest.children.filter((c) => c.isMesh && c !== hpBar && c !== hpFill)]
+    : [chest, skull, armL.upper, armR.upper];
   // WHY: Глаза — главный маркер «враг», явно страхуем их от попадания в detailObjects для LOD
   const safeDetails = detailObjects.filter((o) => o !== eyeL && o !== eyeR);
 
+  // WHY: Trail нужен только игрокам и боссу-Палачу, чтобы не перегружать кадр на орде из 60+ обычных зомби
+  const swingTrail = type === 'executioner' ? createSwingTrail(0xff8844) : null;
+  if (swingTrail) group.add(swingTrail);
+
   group.userData.rig = {
     root, torso, head, armL, armR, legL, legR, hpBar, hpFill,
+    weaponMount: group.userData._execWeaponMount || null,
+    swingTrail,
+    swingTrailSamples: swingTrail
+      ? [{ a: new THREE.Vector3(), b: new THREE.Vector3() }, { a: new THREE.Vector3(), b: new THREE.Vector3() }]
+      : null,
+    swingTrailHead: 0,
     eyeMat, eyes: [eyeL, eyeR], skinMat, helmet, skirt,
     cape: skirt ? { bone: skirt, state: { angle: 0, vel: 0, ax: 0, velX: 0 } } : null,
     flashMeshes, detailObjects: safeDetails, baseTorsoY, baseTorsoScaleY: torso.scale.y, baseLeanOffset,
     isZombie: true, type, scale,
     walkPhase: Math.random() * Math.PI * 2,
-    swingPhase: 0, swingActive: false,
+    swingPhase: 0, swingActive: false, swingSpeedMult: 1.0,
+    lookAtYaw: 0, lookAtPitch: 0, _prevWindup: 0,
     flinch: null, flashState: null,
     prevX: null, prevZ: null,
     weights: { move: 0, run: 0 }
@@ -620,7 +691,9 @@ export function animateCharacter(mesh, state, dt, cameraPos = null, onStep = nul
     if (fs.t >= fs.dur) {
       fs.active = false;
       for (let i = 0; i < rig.flashMeshes.length; i++) {
-        rig.flashMeshes[i].material = rig.skinMat;
+        const m = rig.flashMeshes[i];
+        const orig = fs._originals?.get(m);
+        if (orig) m.material = orig;
       }
     }
   }
@@ -653,12 +726,23 @@ export function animateCharacter(mesh, state, dt, cameraPos = null, onStep = nul
     onStep(px, mesh.position.y, pz, speed > 6.8);
   }
 
+  // Пакет A.2: если attackWindup завершился (был > 0 и стал 0), запускаем быстрый выпад после замаха
+  const wu = rig.isZombie ? (state.attackWindup || 0) : 0;
+  if (rig.isZombie) {
+    if (rig._prevWindup > 0.3 && wu <= 0 && !state.stunned) {
+      // WHY: Порог 0.3 отсекает микро-переходы 0.1->0 при сетевых скачках, которые не являются ударом
+      triggerMeleeSwing(mesh, rig._prevWindup);
+    }
+    rig._prevWindup = wu;
+  }
+
   if (rig.swingActive) {
-    const weightSpeed = rig.currentWeapon === 'axe' || rig.currentWeapon === 'mace' ? 1.85 : rig.isZombie ? 2.1 : 2.55;
+    const weightSpeed = (rig.currentWeapon === 'axe' || rig.currentWeapon === 'mace' ? 1.85 : rig.isZombie ? 2.1 : 2.55) * (rig.swingSpeedMult || 1.0);
     rig.swingPhase += dt * weightSpeed;
     if (rig.swingPhase >= 1) {
       rig.swingPhase = 0;
       rig.swingActive = false;
+      rig.swingSpeedMult = 1.0;
     }
   }
 
@@ -693,6 +777,18 @@ export function animateCharacter(mesh, state, dt, cameraPos = null, onStep = nul
   if (!state.lodSimple) {
     rig.legL.joint.rotation.x = isMoving ? Math.max(0, -curCos) * legAmp * 1.1 : Math.sin(rig.walkPhase) * 0.04;
     rig.legR.joint.rotation.x = isMoving ? Math.max(0, curCos) * legAmp * 1.1 : -Math.sin(rig.walkPhase) * 0.04;
+    // Пакет B.1: IK-сгиб коленей на склонах/мосту — только для живых игроков и босса вне переката
+    if (state.groundY !== undefined && (!rig.isZombie || rig.type === 'executioner') && !isDowned && !state.rolling) {
+      const footTargetY = state.groundY + 0.08;
+      for (let li = 0; li < 2; li++) {
+        const leg = li === 0 ? rig.legL : rig.legR;
+        if (!leg || !leg.joint) continue;
+        leg.joint.getWorldPosition(_tmpV1);
+        const deltaY = _tmpV1.y - footTargetY;
+        const bend = Math.max(-0.4, Math.min(0.6, deltaY * 2.0));
+        leg.joint.rotation.x += (bend - leg.joint.rotation.x) * 0.2;
+      }
+    }
   }
 
   // Пакет 3.3: Слоистый направленный hit-reaction (front / back)
@@ -708,15 +804,37 @@ export function animateCharacter(mesh, state, dt, cameraPos = null, onStep = nul
   }
 
   const baseLean = (rig.isZombie ? 0.24 + (rig.baseLeanOffset || 0) : (rig.weights.move * (0.1 + rig.weights.run * 0.14)));
-  rig.torso.rotation.x = baseLean + flinchPitch;
+  const telegraphTorsoX = wu > 0 ? -0.15 * wu : 0;
+  rig.torso.rotation.x = baseLean + flinchPitch + telegraphTorsoX;
   rig.torso.rotation.z = rig.isZombie ? curSin * 0.11 * rig.weights.move : 0;
 
+  // Пакет A.3: Head look-at с плавным возвратом и аддитивным сложением telegraph + flinch оффсетов
+  if (state.lookAt && !isDowned && !state.stunned) {
+    _tmpLook.copy(state.lookAt).sub(mesh.position);
+    let localYaw = Math.atan2(_tmpLook.x, _tmpLook.z) - mesh.rotation.y;
+    while (localYaw > Math.PI) localYaw -= Math.PI * 2;
+    while (localYaw < -Math.PI) localYaw += Math.PI * 2;
+    const clampedYaw = Math.max(-0.8, Math.min(0.8, localYaw));
+    rig.lookAtYaw += (clampedYaw - rig.lookAtYaw) * 0.15;
+
+    const localPitch = Math.atan2(_tmpLook.y - 1.5, Math.hypot(_tmpLook.x, _tmpLook.z));
+    const clampedPitch = Math.max(-0.5, Math.min(0.4, localPitch));
+    rig.lookAtPitch += (clampedPitch - rig.lookAtPitch) * 0.15;
+  } else {
+    rig.lookAtYaw += (0 - rig.lookAtYaw) * 0.08;
+    rig.lookAtPitch += (0 - rig.lookAtPitch) * 0.08;
+  }
+
+  const telegraphHeadX = wu > 0 ? -0.2 * wu : 0;
+  const flinchHeadX = flinchPitch * 0.35;
   if (state.stunned) {
     rig.torso.rotation.z = Math.sin(nowSec * 22) * 0.3;
     rig.head.rotation.y = Math.sin(nowSec * 18) * 0.45;
+    rig.head.rotation.x = telegraphHeadX + flinchHeadX;
     rig.head.rotation.z = headZ;
   } else {
-    rig.head.rotation.y = 0;
+    rig.head.rotation.y = rig.lookAtYaw;
+    rig.head.rotation.x = rig.lookAtPitch + telegraphHeadX + flinchHeadX;
     rig.head.rotation.z = headZ;
   }
 
@@ -738,7 +856,14 @@ export function animateCharacter(mesh, state, dt, cameraPos = null, onStep = nul
     rig.armR.root.rotation.x = 1.25 + curSin * 0.22 * rig.weights.move - swing.pitch * 0.7;
     if (!state.lodSimple) {
       rig.armL.joint.rotation.x = isMoving ? curSin * 0.35 : 0.05 * curSin;
-      rig.armR.joint.rotation.x = rig.swingActive ? -0.9 * Math.sin(rig.swingPhase * Math.PI) : -curSin * 0.35;
+      if (wu > 0) {
+        // Пакет A.2: правая рука заводится за спину/над плечом для читаемого замаха в силуэте
+        rig.armR.joint.rotation.x = -1.2 * wu;
+        rig.armR.joint.rotation.z = 0.4 * wu;
+      } else {
+        rig.armR.joint.rotation.x = rig.swingActive ? -0.9 * Math.sin(rig.swingPhase * Math.PI) : -curSin * 0.35;
+        rig.armR.joint.rotation.z = 0;
+      }
     }
     rig.torso.rotation.y = swing.torsoYaw * 0.6;
 
@@ -766,6 +891,69 @@ export function animateCharacter(mesh, state, dt, cameraPos = null, onStep = nul
     rig.armL.root.rotation.z = THREE.MathUtils.lerp(blkArmLZ, 0.18, drawW);
     rig.armL.joint.rotation.x = isMoving ? curSin * 0.4 : -0.05 * curSin;
     rig.torso.rotation.y = THREE.MathUtils.lerp(swing.torsoYaw, 0.38, drawW);
+  }
+
+  // Пакет A.1: Динамический quad-след клинка (обновляется только при активном замахе и в пределах LOD)
+  if (rig.swingTrail && rig.weaponMount) {
+    const trail = rig.swingTrail;
+    const ts = trail.userData.trailState;
+    if (state.lodNoTrail) {
+      trail.visible = false;
+    } else if (rig.swingActive && !state.blocking && !isDowned) {
+      // WHY: Обновляем только цепочку предков weaponMount, а не всех детей зомби (в 5–10 раз дешевле и актуально для localToWorld)
+      rig.weaponMount.updateWorldMatrix(true, false);
+      const tipLen = rig.currentWeapon === 'spear' ? 2.05
+        : rig.currentWeapon === 'axe' ? 1.25
+        : rig.currentWeapon === 'mace' ? 0.95
+        : rig.type === 'executioner' ? 1.15
+        : 1.05;
+      _tmpV1.set(0, 0.08, 0);
+      _tmpV2.set(0, tipLen, 0);
+      rig.weaponMount.localToWorld(_tmpV1);
+      rig.weaponMount.localToWorld(_tmpV2);
+
+      if (rig.swingTrailSamples) {
+        const slot = rig.swingTrailSamples[rig.swingTrailHead];
+        slot.a.copy(_tmpV1);
+        slot.b.copy(_tmpV2);
+        rig.swingTrailHead = (rig.swingTrailHead + 1) & 1;
+      }
+
+      if (!ts.initialized) {
+        ts.baseA.copy(_tmpV1);
+        ts.baseB.copy(_tmpV2);
+        ts.tipA.copy(_tmpV1);
+        ts.tipB.copy(_tmpV2);
+        ts.initialized = true;
+      } else {
+        ts.baseA.copy(ts.tipA);
+        ts.baseB.copy(ts.tipB);
+        ts.tipA.copy(_tmpV1);
+        ts.tipB.copy(_tmpV2);
+      }
+
+      // WHY: Переводим мировые точки ленты в локальную систему mesh, т.к. trail — child персонажа (не уплывает и не утекает)
+      const posAttr = trail.geometry.attributes.position;
+      _tmpV3.copy(ts.baseA); mesh.worldToLocal(_tmpV3); posAttr.setXYZ(0, _tmpV3.x, _tmpV3.y, _tmpV3.z);
+      _tmpV3.copy(ts.baseB); mesh.worldToLocal(_tmpV3); posAttr.setXYZ(1, _tmpV3.x, _tmpV3.y, _tmpV3.z);
+      _tmpV3.copy(ts.tipA);  mesh.worldToLocal(_tmpV3); posAttr.setXYZ(2, _tmpV3.x, _tmpV3.y, _tmpV3.z);
+      _tmpV3.copy(ts.tipB);  mesh.worldToLocal(_tmpV3); posAttr.setXYZ(3, _tmpV3.x, _tmpV3.y, _tmpV3.z);
+      posAttr.needsUpdate = true;
+
+      trail.visible = true;
+      trail.material.opacity = 0.85;
+      ts.active = true;
+      ts.t += dt;
+    } else if (ts.active) {
+      const fadeRate = (state.blocking || isDowned || !rig.swingActive) ? (state.blocking ? 25 : 12) : 12;
+      trail.material.opacity *= Math.exp(-dt * fadeRate);
+      if (trail.material.opacity < 0.02) {
+        trail.material.opacity = 0;
+        trail.visible = false;
+        ts.active = false;
+        ts.initialized = false;
+      }
+    }
   }
 }
 
@@ -933,7 +1121,18 @@ export class ZombieCorpseManager {
   }
 
   spawnFromMesh(mesh, impulseX = 0, impulseZ = 0) {
-    if (mesh.userData.rig?.hpBar) mesh.userData.rig.hpBar.visible = false;
+    const rig = mesh.userData.rig;
+    if (rig?.hpBar) rig.hpBar.visible = false;
+    if (rig?.swingTrail) rig.swingTrail.visible = false;
+    // WHY: При смертельном ударе труп уходит из zombieMeshes раньше 60 мс — сбрасываем hit-flash немедленно
+    if (rig?.flashState?.active && rig.flashMeshes) {
+      rig.flashState.active = false;
+      for (let i = 0; i < rig.flashMeshes.length; i++) {
+        const m = rig.flashMeshes[i];
+        const orig = rig.flashState._originals?.get(m);
+        if (orig) m.material = orig;
+      }
+    }
     this.corpses.push({
       mesh,
       vx: impulseX + (Math.random() - 0.5) * 2.4,
