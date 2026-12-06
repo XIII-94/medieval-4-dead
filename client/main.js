@@ -8,6 +8,7 @@ import RAPIER from '@dimforge/rapier3d-compat';
 import { CONFIG } from '/shared/config.js';
 import { AudioSystem } from './audio.js';
 import { createMaterialLibrary, createMossTexture, createCobwebTexture, createNightEnvMap } from './textures.js';
+import { PBRTextureLoader, PBR_MANIFEST } from './texturesPBR.js';
 import {
   createPlayerMesh,
   updatePlayerWeapon,
@@ -304,6 +305,32 @@ class GameClient {
 
       const maxAniso = this.renderer.capabilities?.getMaxAnisotropy?.() || 8;
       this.mats = createMaterialLibrary(maxAniso);
+
+      // WHY: Гибридный PBR — грузим 6 1K-наборов с Poly Haven CDN с прогресс-баром; при ошибке остаются процедурные
+      this.pbrLoader = new PBRTextureLoader(this.renderer);
+      const preloadEl = document.getElementById('texture-preload');
+      const fillEl = document.getElementById('preload-fill');
+      const statusEl = document.getElementById('preload-status');
+      if (preloadEl) preloadEl.classList.remove('hidden');
+      try {
+        const res = await this.pbrLoader.loadAll((loaded, total, label) => {
+          const pct = total > 0 ? Math.round((loaded / total) * 100) : 100;
+          if (fillEl) fillEl.style.width = `${pct}%`;
+          if (statusEl) statusEl.textContent = loaded < total ? `${label} (${loaded}/${total})` : 'Применение PBR-материалов...';
+        });
+        for (const key of Object.keys(PBR_MANIFEST)) {
+          if (!this.mats[key]) continue;
+          const opts = key === 'dirt' ? { repeat: [20, 20], normalScale: 0.75 } : { normalScale: 0.8 };
+          this.pbrLoader.applyToMaterial(this.mats[key], key, opts);
+        }
+        // WHY: Крыши делят каменный набор со стенами, чтобы не выпадать из стиля при подгрузке CDN
+        this.pbrLoader.applyToMaterial(this.mats.roof, 'stone', { normalScale: 0.8 });
+        console.info(`[PBR] CDN загружено: ${res.loaded}/${res.total}` + (res.failed.length ? ` (fallback: ${res.failed.join(', ')})` : ''));
+      } catch (pbrErr) {
+        console.warn('[PBR] Ошибка загрузки CDN — используются процедурные текстуры:', pbrErr);
+      } finally {
+        if (preloadEl) preloadEl.classList.add('hidden');
+      }
       // WHY: Ночная PMREM env-карта даёт реальные лунные и факельные блики на броне, оружии и воде
       try {
         this.scene.environment = createNightEnvMap(this.renderer);
@@ -444,6 +471,24 @@ class GameClient {
     this.postPass.uniforms.uGrain.value = p.grain;
     this.postPass.uniforms.uGodRays.value = p.godRays;
     this.dofEnabled = p.dof;
+
+    // WHY: На LOW/MEDIUM отключаем normalMap у PBR-материалов ради FPS; на HIGH/ULTRA включаем полный рельеф
+    if (this.mats) {
+      const useNormals = name === 'HIGH' || name === 'ULTRA';
+      for (const mat of Object.values(this.mats)) {
+        if (!mat || !mat.isMeshStandardMaterial || !mat.userData?._pbrManaged) continue;
+        const activeNormal = mat.userData._pbrNormalMap || mat.userData._procNormalMap || null;
+        const nextNormal = useNormals ? activeNormal : null;
+        if (mat.normalMap !== nextNormal) {
+          mat.normalMap = nextNormal;
+          mat.needsUpdate = true;
+        }
+        if (mat.normalScale) {
+          const s = useNormals ? 0.8 : 0.0;
+          mat.normalScale.set(s, s);
+        }
+      }
+    }
   }
 
   _initTrajectoryLine() {
