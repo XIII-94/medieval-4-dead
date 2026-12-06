@@ -89,12 +89,31 @@ io.on('connection', (socket) => {
 
   socket.on(MSG.LOBBY_START, () => {
     const room = rooms.get(socketRoom.get(socket.id));
-    if (room && room.hostId === socket.id && room.phase === 'lobby') room.startGame(false);
+    if (!room) {
+      socket.emit(MSG.ERROR, { message: 'Соединение с комнатой потеряно — обновите страницу (F5).' });
+      return;
+    }
+    if (room.hostId === socket.id && room.phase === 'lobby') {
+      try {
+        room.startGame(false);
+      } catch (err) {
+        console.error('[startGame] ошибка запуска:', err);
+        room.phase = 'lobby';
+        socket.emit(MSG.ERROR, { message: `Ошибка запуска матча: ${err.message}` });
+      }
+    }
   });
 
   socket.on(MSG.RESTART, () => {
     const room = rooms.get(socketRoom.get(socket.id));
-    if (room && room.hostId === socket.id) room.startGame(false);
+    if (room && room.hostId === socket.id) {
+      try {
+        room.startGame(false);
+      } catch (err) {
+        console.error('[restart] ошибка перезапуска:', err);
+        socket.emit(MSG.ERROR, { message: `Ошибка перезапуска: ${err.message}` });
+      }
+    }
   });
 
   socket.on(MSG.INPUT, (data) => {

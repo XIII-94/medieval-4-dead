@@ -21,11 +21,17 @@ export class PhysicsWorld {
     this.props = new Map();
     this.drawbridgeCollider = null;
     this.safeGateColliders = new Map();
-    // WHY: KinematicCharacterController решает скольжение капсулы и step-up 0.25 м без собственного трения Rapier
-    this.charController = this.world.createCharacterController?.(0.02) || null;
-    if (this.charController) {
-      this.charController.enableAutostep(CONFIG.PHYSICS.stepHeight || 0.25, 0.2, true);
-      this.charController.setApplyImpulsesToDynamicBodies?.(true);
+    // WHY: KinematicCharacterController решает скольжение капсулы и step-up 0.25 м; try/catch страхует от версионных отличий Rapier WASM
+    this.charController = null;
+    try {
+      if (typeof this.world.createCharacterController === 'function') {
+        this.charController = this.world.createCharacterController(0.02);
+        this.charController.enableAutostep?.(CONFIG.PHYSICS.stepHeight || 0.25, 0.2, true);
+        this.charController.setApplyImpulsesToDynamicBodies?.(true);
+      }
+    } catch (e) {
+      console.warn('[Physics] CharacterController недоступен, используется AABB-коллизия:', e.message);
+      this.charController = null;
     }
 
     this._buildStaticWorld();
@@ -116,17 +122,43 @@ export class PhysicsWorld {
     let nz = desiredPos.z;
     let grounded = false;
 
+    let usedController = false;
     if (this.charController) {
-      this.charController.computeColliderMovement(col, { x: dx, y: dy, z: dz });
-      const m = this.charController.computedMovement();
-      nx = curPos.x + m.x;
-      ny = curPos.y + m.y;
-      nz = curPos.z + m.z;
-      grounded = !!this.charController.computedGrounded();
-      // WHY: ClipVelocity по заблокированным осям убирает «прилипание» скорости в стену и потолок
-      if (Math.abs(dx) > 1e-4 && Math.abs(m.x) < Math.abs(dx) * 0.2) vel.x = 0;
-      if (Math.abs(dz) > 1e-4 && Math.abs(m.z) < Math.abs(dz) * 0.2) vel.z = 0;
-      if (dy > 1e-4 && m.y < dy * 0.2) vel.y = 0;
+      try {
+        this.charController.computeColliderMovement(col, { x: dx, y: dy, z: dz });
+        const m = this.charController.computedMovement();
+        nx = curPos.x + m.x;
+        ny = curPos.y + m.y;
+        nz = curPos.z + m.z;
+        grounded = !!this.charController.computedGrounded();
+        // WHY: ClipVelocity по заблокированным осям убирает «прилипание» скорости в стену и потолок
+        if (Math.abs(dx) > 1e-4 && Math.abs(m.x) < Math.abs(dx) * 0.2) vel.x = 0;
+        if (Math.abs(dz) > 1e-4 && Math.abs(m.z) < Math.abs(dz) * 0.2) vel.z = 0;
+        if (dy > 1e-4 && m.y < dy * 0.2) vel.y = 0;
+        usedController = true;
+      } catch (e) {
+        console.warn('[Physics] CharacterController fallback:', e.message);
+        this.charController = null;
+      }
+    }
+
+    if (!usedController) {
+      // Надёжный AABB-фолбэк по стенам карты, если CharacterController отключён
+      const r = CONFIG.PHYSICS.PLAYER_RADIUS;
+      for (const w of this.mapData.walls) {
+        const hx = w.sx * 0.5 + r, hz = w.sz * 0.5 + r;
+        if (Math.abs(nx - w.x) < hx && Math.abs(nz - w.z) < hz) {
+          const penX = hx - Math.abs(nx - w.x);
+          const penZ = hz - Math.abs(nz - w.z);
+          if (penX < penZ) {
+            nx = w.x + (nx >= w.x ? hx : -hx);
+            vel.x = 0;
+          } else {
+            nz = w.z + (nz >= w.z ? hz : -hz);
+            vel.z = 0;
+          }
+        }
+      }
     }
 
     if (ny < minY) {
@@ -135,7 +167,6 @@ export class PhysicsWorld {
     }
 
     rb.setNextKinematicTranslation({ x: nx, y: ny, z: nz });
-    rb.setTranslation({ x: nx, y: ny, z: nz }, true);
 
     if (!grounded && vel.y <= 0.05) {
       // WHY: Дополнительный raycast на 0.05 м от низа капсулы страхует определение onGround на стыках

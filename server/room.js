@@ -190,7 +190,16 @@ export class GameRoom {
   _startLoop() {
     if (this.simInterval) clearInterval(this.simInterval);
     const dt = 1 / CONFIG.NET.SIM_HZ;
-    this.simInterval = setInterval(() => this._tick(dt), 1000 / CONFIG.NET.SIM_HZ);
+    this.simInterval = setInterval(() => {
+      try {
+        this._tick(dt);
+      } catch (err) {
+        if (!this._lastTickErr || Date.now() - this._lastTickErr > 2000) {
+          this._lastTickErr = Date.now();
+          console.error('[GameRoom._tick] ошибка тика:', err);
+        }
+      }
+    }, 1000 / CONFIG.NET.SIM_HZ);
   }
 
   handleInput(socketId, data) {
