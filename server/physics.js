@@ -74,8 +74,7 @@ export class PhysicsWorld {
         : RAPIER.ColliderDesc.cuboid(p.sx / 2, p.sy / 2, p.sz / 2).setMass(cfg.mass || 35).setFriction(0.7).setRestitution(0.15);
       const col = this.world.createCollider(colDesc, rb);
       this.colliderToEntity.set(col.handle, { type: 'prop', id: p.id });
-      p._rb = rb;
-      p._col = col;
+      // WHY: Не мутируем mapData.props объектами Rapier WASM (_rb/_col), иначе Socket.IO падает при сериализации MSG.GAME_INIT
       this._rbToPropId.set(rb.handle, p.id);
       this.props.set(p.id, {
         id: p.id, kind: p.kind, body: rb, collider: col, mass: cfg.mass || 0,
