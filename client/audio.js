@@ -497,51 +497,84 @@ export class AudioSystem {
     this._releaseVoice(v, dur + 0.02);
   }
 
-  // 3-слойный удар: Thud + Squelch + Material Ring
+  // WHY: Общие хелперы тона и шумового всплеска убирают дублирование в слоистом синтезе ударов по материалу
+  _playTone(now, v, type, freqStart, freqEnd, dur, gain) {
+    const osc = this.ctx.createOscillator();
+    const g = this.ctx.createGain();
+    osc.type = type;
+    osc.frequency.setValueAtTime(Math.max(20, freqStart), now);
+    if (freqEnd && freqEnd !== freqStart) {
+      osc.frequency.exponentialRampToValueAtTime(Math.max(20, freqEnd), now + dur);
+    }
+    g.gain.setValueAtTime(gain, now);
+    g.gain.exponentialRampToValueAtTime(0.001, now + dur);
+    osc.connect(g); g.connect(v.panner);
+    osc.onended = () => { osc.disconnect(); g.disconnect(); };
+    osc.start(now); osc.stop(now + dur + 0.01);
+  }
+
+  _playNoiseBurst(now, v, freqLow, freqHigh, dur, gain, type = 'bandpass') {
+    const src = this.ctx.createBufferSource();
+    src.buffer = this.noiseBuffer;
+    const f = this.ctx.createBiquadFilter();
+    f.type = type;
+    if (type === 'bandpass') {
+      f.frequency.value = freqLow + Math.random() * (freqHigh - freqLow);
+      f.Q.value = 3;
+    } else {
+      f.frequency.value = freqHigh;
+    }
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(gain, now);
+    g.gain.exponentialRampToValueAtTime(0.001, now + dur);
+    src.connect(f); f.connect(g); g.connect(v.panner);
+    src.onended = () => { src.disconnect(); f.disconnect(); g.disconnect(); };
+    src.start(now); src.stop(now + dur + 0.01);
+  }
+
+  // Слоистый удар по материалу: flesh / bone / metal / wood / stone
   playMeleeHit({ material = 'flesh', weight = 0.5, x = 0, y = 1, z = 0 } = {}) {
     if (!this._allowSound('hit', 70)) return;
-    const v = this._acquireVoice(x, y, z, { refDist: 4, maxDist: 50, dry: 0.7, wet: 0.3 });
+    const wet = material === 'stone' ? 0.55 : material === 'metal' ? 0.45 : 0.3;
+    const v = this._acquireVoice(x, y, z, { refDist: 4, maxDist: 50, dry: 0.7, wet });
     if (!v) return;
     const now = this.ctx.currentTime;
     const mCfg = CONFIG.AUDIO.MELEE_HIT;
-
-    const thud = this.ctx.createOscillator();
-    const thudG = this.ctx.createGain();
-    thud.type = weight > 0.65 ? 'triangle' : 'sine';
-    thud.frequency.setValueAtTime(mCfg.thudFreq[0] + (1 - weight) * (mCfg.thudFreq[1] - mCfg.thudFreq[0]), now);
-    thud.frequency.exponentialRampToValueAtTime(38, now + 0.06);
-    thudG.gain.setValueAtTime(0.32 + weight * 0.22, now);
-    thudG.gain.exponentialRampToValueAtTime(0.001, now + 0.07);
-    thud.connect(thudG); thudG.connect(v.panner);
-    thud.onended = () => { thud.disconnect(); thudG.disconnect(); };
-    thud.start(now); thud.stop(now + 0.075);
-
-    const noise = this.ctx.createBufferSource();
-    noise.buffer = this.noiseBuffer;
-    const bp = this.ctx.createBiquadFilter();
-    bp.type = 'bandpass';
-    bp.frequency.value = mCfg.squelchFreq[0] + Math.random() * (mCfg.squelchFreq[1] - mCfg.squelchFreq[0]);
-    const nG = this.ctx.createGain();
-    nG.gain.setValueAtTime(0.38, now);
-    nG.gain.exponentialRampToValueAtTime(0.001, now + 0.045);
-    noise.connect(bp); bp.connect(nG); nG.connect(v.panner);
-    noise.onended = () => { noise.disconnect(); bp.disconnect(); nG.disconnect(); };
-    noise.start(now); noise.stop(now + 0.05);
-
-    const ringFreq = mCfg.ringByMaterial[material] || 0;
     let maxDur = 0.08;
-    if (ringFreq > 0) {
-      const ring = this.ctx.createOscillator();
-      const rG = this.ctx.createGain();
-      ring.type = 'sine';
-      ring.frequency.value = ringFreq * (0.95 + Math.random() * 0.1);
-      const len = 0.09 + weight * 0.16;
-      maxDur = len + 0.02;
-      rG.gain.setValueAtTime(material === 'metal' ? 0.22 : 0.15, now);
-      rG.gain.exponentialRampToValueAtTime(0.001, now + len);
-      ring.connect(rG); rG.connect(v.panner);
-      ring.onended = () => { ring.disconnect(); rG.disconnect(); };
-      ring.start(now); ring.stop(now + maxDur);
+
+    if (material === 'metal') {
+      const mGain = 0.35 * (1 + weight * 0.3);
+      this._playTone(now, v, 'triangle', 680, 260, 0.15, mGain);
+      const ringF = (mCfg.ringByMaterial.metal || 2400) + Math.random() * 800;
+      this._playTone(now, v, 'sine', ringF, ringF * 0.96, 0.25, 0.22 * (1 + weight * 0.2));
+      maxDur = 0.27;
+    } else if (material === 'wood') {
+      this._playTone(now, v, 'sine', 180, 80, 0.06, 0.32 * (1 + weight * 0.15));
+      this._playNoiseBurst(now, v, 600, 900, 0.08, 0.28 * (1 + weight * 0.15), 'bandpass');
+      this._playNoiseBurst(now, v, 2200, 2800, 0.015, 0.24, 'bandpass');
+      maxDur = 0.1;
+    } else if (material === 'stone') {
+      this._playTone(now, v, 'triangle', 90, 40, 0.1, 0.34 * (1 + weight * 0.2));
+      this._playNoiseBurst(now, v, 80, 400, 0.06, 0.26, 'lowpass');
+      this._playTone(now, v, 'sine', 320, 290, 0.2, 0.16);
+      maxDur = 0.22;
+    } else if (material === 'bone') {
+      this._playTone(now, v, 'triangle', 120, 60, 0.08, 0.34 * (1 + weight * 0.15));
+      this._playNoiseBurst(now, v, 1800, 2400, 0.03, 0.3, 'bandpass');
+      this._playTone(now, v, 'square', 3200, 3200, 0.015, 0.16);
+      maxDur = 0.1;
+    } else {
+      // flesh (сохранено поведение thud + squelch + опциональный ring)
+      const fGain = 0.38 * (1 + weight * 0.15);
+      const f0 = mCfg.thudFreq[0] + (1 - weight) * (mCfg.thudFreq[1] - mCfg.thudFreq[0]);
+      this._playTone(now, v, weight > 0.65 ? 'triangle' : 'sine', f0, 38, 0.07, 0.32 + weight * 0.22);
+      this._playNoiseBurst(now, v, mCfg.squelchFreq[0], mCfg.squelchFreq[1], 0.045, fGain, 'bandpass');
+      const ringFreq = mCfg.ringByMaterial.flesh || 0;
+      if (ringFreq > 0) {
+        const len = 0.09 + weight * 0.16;
+        this._playTone(now, v, 'sine', ringFreq, ringFreq, len, 0.15);
+        maxDur = len + 0.02;
+      }
     }
     this._releaseVoice(v, maxDur);
   }
@@ -668,6 +701,15 @@ export class AudioSystem {
   play3D(kind, x, y, z, opts = {}) {
     if (kind === 'bow_draw') { this.playBowDraw(x, y, z, opts.charge || 0); return; }
     if (kind === 'step') { this.playFootstep(x, y, z, opts.surface || 'dirt'); return; }
+    if (kind === 'parry_perfect') {
+      const vp = this._acquireVoice(x, y, z, { refDist: 5, maxDist: 60, dry: 0.55, wet: 0.6 });
+      if (!vp) return;
+      const t0 = this.ctx.currentTime;
+      this._playTone(t0, vp, 'sine', 2400, 4800, 0.2, 0.28);
+      this._playTone(t0, vp, 'triangle', 1200, 2400, 0.16, 0.18);
+      this._releaseVoice(vp, 0.24);
+      return;
+    }
     if (kind !== 'horn' && !this._allowSound(kind, 80)) return;
     const v = this._acquireVoice(x, y, z, {
       refDist: kind === 'horn' ? 14 : 4,

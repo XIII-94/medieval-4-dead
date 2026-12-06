@@ -25,7 +25,18 @@ export const CONFIG = {
     MAX_STAMINA: 100,
     STAMINA_REGEN: 20,
     BLOCK_STAMINA_DRAIN: 18,
-    BLOCK_DAMAGE_REDUCTION: 0.75
+    BLOCK_DAMAGE_REDUCTION: 0.75,
+    // WHY: Точные константы Source SDK (HL2/CS) в юнитах/с + масштаб 1 u ≈ 1/60 м
+    sv_maxspeed: 320,
+    sv_accelerate: 10,
+    sv_friction: 4.8,
+    sv_stopspeed: 80,
+    sv_airaccelerate: 10,
+    sv_gravity: 800,
+    sv_jumpvelocity: 268,
+    sv_maxvelocity: 3500,
+    unitToMeter: 1 / 60,
+    stepHeight: 0.25
   },
   MAP: {
     SEGMENT_LENGTH: 110,
@@ -204,7 +215,25 @@ export const CONFIG = {
     ]
   },
   FEEL: {
-    hitStop: { light: 60, heavy: 90, dagger: 40, ranged: 40, door: 30, parry: 50, lightScale: 0.12, rangedScale: 0.55, parryScale: 0.05, recoverMs: 120, repeatWindowMs: 200, repeatFactor: 0.6 },
+    hitStop: {
+      light: 60, heavy: 90, dagger: 40, ranged: 40, door: 30, parry: 50,
+      lightScale: 0.12, rangedScale: 0.55, parryScale: 0.05,
+      recoverMs: 120, repeatWindowMs: 200, repeatFactor: 0.6,
+      byWeapon: {
+        sword:  { holdMult: 1.0,  scaleMult: 1.0 },
+        axe:    { holdMult: 1.35, scaleMult: 0.85 },
+        mace:   { holdMult: 1.25, scaleMult: 0.9 },
+        spear:  { holdMult: 0.85, scaleMult: 1.1 },
+        dagger: { holdMult: 0.6,  scaleMult: 1.2 }
+      },
+      byMaterial: {
+        flesh: { holdMult: 1.0,  scaleMult: 1.0 },
+        bone:  { holdMult: 1.2,  scaleMult: 0.9 },
+        metal: { holdMult: 0.7,  scaleMult: 1.15 },
+        wood:  { holdMult: 0.9,  scaleMult: 1.0 },
+        stone: { holdMult: 0.55, scaleMult: 1.2 }
+      }
+    },
     shake: {
       melee_light:       { intensity: 0.015, freq: 22, decay: 0.15 },
       melee_heavy:       { intensity: 0.04,  freq: 14, decay: 0.35 },

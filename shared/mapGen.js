@@ -119,19 +119,73 @@ export function generateMap(seed) {
       });
     }
 
-    const propCount = biome === 'bridge' ? 10 : 16;
-    for (let i = 0; i < propCount; i++) {
-      const kind = rng.pick(['barrel', 'powder_barrel', 'crate', 'fence']);
-      const px = rng.range(-segHalfW + 2.2, segHalfW - 2.2);
-      const pz = rng.range(startZ + 10, endZ - 10);
-      if (biome === 'bridge' && Math.abs(pz - (startZ + segLen * 0.52)) < 9) continue;
+    // WHY: Сценарная расстановка props (Пакет E.3) вместо случайного разброса — мир читается обжитым и не блокирует проход
+    const isBlocked = (x, z, r = 1.0, allowCenter = false) => {
+      if (!allowCenter && Math.abs(x) < 2.2) return true;
+      if (biome === 'bridge' && Math.abs(z - (startZ + segLen * 0.52)) < 9.5) return true;
+      for (const w of map.walls) {
+        if (Math.abs(x - w.x) < w.sx * 0.5 + r && Math.abs(z - w.z) < w.sz * 0.5 + r) return true;
+      }
+      for (const d of map.doors) {
+        if (Math.abs(x - d.x) < d.sx * 0.5 + r + 0.6 && Math.abs(z - d.z) < d.sz * 0.5 + r + 1.2) return true;
+      }
+      for (const pr of map.props) {
+        if (Math.hypot(x - pr.x, z - pr.z) < (pr.sx * 0.5 + r)) return true;
+      }
+      return false;
+    };
+
+    const addProp = (kind, x, y, z, sx, sy, sz, scenario, subkind = kind) => {
       map.props.push({
-        id: nextId(kind), kind, x: px,
-        y: (kind === 'barrel' || kind === 'powder_barrel') ? 0.65 : kind === 'crate' ? 0.6 : 0.75, z: pz,
-        sx: kind === 'fence' ? 2.6 : 1.0, sy: kind === 'fence' ? 1.3 : 1.1, sz: kind === 'fence' ? 0.3 : 1.0,
+        id: nextId(kind), kind, subkind, scenario, x, y, z, sx, sy, sz,
         hp: CONFIG.DESTRUCTIBLES[kind].hp, segment: segIdx
       });
-    }
+    };
+
+    const scenariosByBiome = {
+      village:     ['stack_corner', 'table_scatter', 'firewood_pile', 'barrel_wall', 'debris_entrance'],
+      forest:      ['debris_entrance', 'firewood_pile', 'barrel_wall', 'stack_corner'],
+      bridge:      ['barrel_wall', 'debris_entrance', 'stack_corner'],
+      castle_port: ['stack_corner', 'barrel_wall', 'table_scatter', 'firewood_pile', 'debris_entrance']
+    };
+    const scenarios = scenariosByBiome[biome] || ['stack_corner', 'barrel_wall'];
+
+    scenarios.forEach((scenario, sIdx) => {
+      const side = (sIdx % 2 === 0 ? -1 : 1);
+      const baseZ = startZ + 14 + ((sIdx + 0.5) / scenarios.length) * (segLen - 28);
+      const wallX = side * (segHalfW - 1.6);
+
+      if (scenario === 'stack_corner') {
+        if (isBlocked(wallX, baseZ, 1.3)) return;
+        addProp('barrel', wallX, 0.55, baseZ, 0.95, 1.1, 0.95, scenario);
+        addProp(rng.next() < 0.35 ? 'powder_barrel' : 'barrel', wallX - side * 0.95, 0.55, baseZ + 0.2, 0.95, 1.1, 0.95, scenario);
+        addProp('barrel', wallX - side * 0.25, 0.55, baseZ - 0.95, 0.95, 1.1, 0.95, scenario);
+      } else if (scenario === 'barrel_wall') {
+        if (isBlocked(wallX, baseZ, 0.9)) return;
+        addProp(rng.next() < 0.4 ? 'powder_barrel' : 'barrel', wallX, 0.55, baseZ, 1.0, 1.1, 1.0, scenario);
+      } else if (scenario === 'debris_entrance') {
+        const ex = side * Math.min(segHalfW - 2.2, 3.4);
+        const ez = startZ + 11 + sIdx * 2.5;
+        if (isBlocked(ex, ez, 1.2, true)) return;
+        addProp('crate', ex, 0.55, ez, 1.35, 1.05, 0.95, scenario, 'cart');
+        addProp('fence', ex - side * 1.1, 0.55, ez + 0.6, 1.8, 0.95, 0.3, scenario, 'debris');
+      } else if (scenario === 'table_scatter') {
+        const tx = side * (segHalfW - 2.6);
+        if (isBlocked(tx, baseZ, 1.4)) return;
+        addProp('crate', tx, 0.45, baseZ, 1.8, 0.9, 1.1, scenario, 'table');
+        // Мелкие props на столе: 3 кружки/свечи + 1 кувшин
+        addProp('barrel', tx - 0.45, 1.02, baseZ - 0.2, 0.18, 0.24, 0.18, scenario, 'mug');
+        addProp('barrel', tx + 0.35, 1.02, baseZ + 0.15, 0.16, 0.22, 0.16, scenario, 'mug');
+        addProp('barrel', tx + 0.05, 1.06, baseZ - 0.25, 0.12, 0.28, 0.12, scenario, 'candle');
+        addProp('barrel', tx - 0.1, 1.1, baseZ + 0.2, 0.28, 0.38, 0.28, scenario, 'pitcher');
+      } else if (scenario === 'firewood_pile') {
+        const fx = side * (segHalfW - 1.9);
+        if (isBlocked(fx, baseZ, 1.1)) return;
+        for (let k = 0; k < 3; k++) {
+          addProp('barrel', fx - side * (k * 0.28), 0.2 + (k === 2 ? 0.22 : 0), baseZ + (k - 1) * 0.22, 0.26, 0.85, 0.26, scenario, 'firewood');
+        }
+      }
+    });
 
     const allMelee = Object.keys(CONFIG.MELEE_WEAPONS);
     const allRanged = Object.keys(CONFIG.RANGED_WEAPONS);

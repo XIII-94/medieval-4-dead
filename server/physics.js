@@ -21,6 +21,12 @@ export class PhysicsWorld {
     this.props = new Map();
     this.drawbridgeCollider = null;
     this.safeGateColliders = new Map();
+    // WHY: KinematicCharacterController решает скольжение капсулы и step-up 0.25 м без собственного трения Rapier
+    this.charController = this.world.createCharacterController?.(0.02) || null;
+    if (this.charController) {
+      this.charController.enableAutostep(CONFIG.PHYSICS.stepHeight || 0.25, 0.2, true);
+      this.charController.setApplyImpulsesToDynamicBodies?.(true);
+    }
 
     this._buildStaticWorld();
   }
@@ -77,16 +83,68 @@ export class PhysicsWorld {
   }
 
   createCharacterBody(id, type, x, y, z, radius, halfHeight) {
-    const rb = this.world.createRigidBody(
-      RAPIER.RigidBodyDesc.dynamic().setTranslation(x, y, z).lockRotations().setLinearDamping(4.0)
-    );
-    const col = this.world.createCollider(
-      RAPIER.ColliderDesc.capsule(halfHeight, radius).setFriction(0.15).setRestitution(0.05).setDensity(type === 'player' ? 2.0 : 1.2), rb
-    );
+    // WHY: Игрок управляется Source-физикой через kinematicPositionBased, чтобы трение/демпфирование Rapier не ломало ускорение
+    const desc = type === 'player'
+      ? RAPIER.RigidBodyDesc.kinematicPositionBased().setTranslation(x, y, z)
+      : RAPIER.RigidBodyDesc.dynamic().setTranslation(x, y, z).lockRotations().setLinearDamping(4.0);
+    const rb = this.world.createRigidBody(desc);
+    const colDesc = RAPIER.ColliderDesc.capsule(halfHeight, radius)
+      .setFriction(type === 'player' ? 0.0 : 0.15)
+      .setRestitution(type === 'player' ? 0.0 : 0.05)
+      .setDensity(type === 'player' ? 2.0 : 1.2);
+    const col = this.world.createCollider(colDesc, rb);
     this.bodies.set(id, rb);
     this.colliders.set(id, col);
     this.colliderToEntity.set(col.handle, { type, id });
     return rb;
+  }
+
+  resolveCharacterMove(id, curPos, desiredPos, vel) {
+    const rb = this.bodies.get(id);
+    const col = this.colliders.get(id);
+    const minY = CONFIG.PHYSICS.PLAYER_HALF_HEIGHT + CONFIG.PHYSICS.PLAYER_RADIUS;
+    if (!rb || !col) {
+      const ny = Math.max(minY, desiredPos.y);
+      return { x: desiredPos.x, y: ny, z: desiredPos.z, onGround: ny <= minY + 0.02 };
+    }
+
+    const dx = desiredPos.x - curPos.x;
+    const dy = desiredPos.y - curPos.y;
+    const dz = desiredPos.z - curPos.z;
+    let nx = desiredPos.x;
+    let ny = desiredPos.y;
+    let nz = desiredPos.z;
+    let grounded = false;
+
+    if (this.charController) {
+      this.charController.computeColliderMovement(col, { x: dx, y: dy, z: dz });
+      const m = this.charController.computedMovement();
+      nx = curPos.x + m.x;
+      ny = curPos.y + m.y;
+      nz = curPos.z + m.z;
+      grounded = !!this.charController.computedGrounded();
+      // WHY: ClipVelocity по заблокированным осям убирает «прилипание» скорости в стену и потолок
+      if (Math.abs(dx) > 1e-4 && Math.abs(m.x) < Math.abs(dx) * 0.2) vel.x = 0;
+      if (Math.abs(dz) > 1e-4 && Math.abs(m.z) < Math.abs(dz) * 0.2) vel.z = 0;
+      if (dy > 1e-4 && m.y < dy * 0.2) vel.y = 0;
+    }
+
+    if (ny < minY) {
+      ny = minY;
+      grounded = true;
+    }
+
+    rb.setNextKinematicTranslation({ x: nx, y: ny, z: nz });
+    rb.setTranslation({ x: nx, y: ny, z: nz }, true);
+
+    if (!grounded && vel.y <= 0.05) {
+      // WHY: Дополнительный raycast на 0.05 м от низа капсулы страхует определение onGround на стыках
+      const footY = ny - CONFIG.PHYSICS.PLAYER_HALF_HEIGHT - CONFIG.PHYSICS.PLAYER_RADIUS + 0.02;
+      const ray = new RAPIER.Ray({ x: nx, y: footY, z: nz }, { x: 0, y: -1, z: 0 });
+      const hit = this.world.castRay(ray, 0.07, true, undefined, undefined, undefined, rb);
+      if (hit) grounded = true;
+    }
+    return { x: nx, y: ny, z: nz, onGround: grounded };
   }
 
   removeBody(id) {

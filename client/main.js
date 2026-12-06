@@ -7,12 +7,15 @@ import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 import RAPIER from '@dimforge/rapier3d-compat';
 import { CONFIG } from '/shared/config.js';
 import { AudioSystem } from './audio.js';
-import { createMaterialLibrary } from './textures.js';
+import { createMaterialLibrary, createMossTexture, createCobwebTexture } from './textures.js';
 import {
   createPlayerMesh,
   updatePlayerWeapon,
   triggerMeleeSwing,
   triggerFlinch,
+  triggerDeath,
+  applyBloodDecal,
+  clearBloodDecals,
   createZombieMesh,
   animateCharacter,
   createProjectileMesh,
@@ -59,6 +62,8 @@ const LOD_DIST = {
 
 // WHY: Переиспользуемый вектор цели look-at для зомби исключает аллокации в _syncSceneFromInterp
 const _tmpLookAt = new THREE.Vector3();
+const _tmpHitPt = new THREE.Vector3();
+const _tmpHitNorm = new THREE.Vector3();
 
 const SHADOW_BOUNDS = {
   ULTRA:  { d: 34, far: 110 },
@@ -213,6 +218,7 @@ class GameClient {
     this.myAmmo = 36;
     this.myState = 'alive';
     this.myBlocking = false;
+    this.parryBuffUntil = 0;
     this.myHasShield = true;
     this.myClass = 'swordsman';
     this.cameraMode = 'first';
@@ -226,6 +232,8 @@ class GameClient {
 
     this.playerMeshes = new Map();
     this.zombieMeshes = new Map();
+    this._dyingMeshes = new Map();
+    this._lastExplosion = { x: 0, z: 0, t: 0 };
     this.doorMeshes = new Map();
     this.propMeshes = new Map();
     this.projMeshes = new Map();
@@ -409,7 +417,9 @@ class GameClient {
   _buildMenuPreviewBackdrop() {
     // WHY: Пока игрок в лобби, фон не пустой чёрный экран, а живая ночная сцена деревни с огнями
     this.menuGroup = new THREE.Group();
-    const gnd = new THREE.Mesh(new THREE.PlaneGeometry(60, 60), this.mats.dirt);
+    const gndGeo = new THREE.PlaneGeometry(60, 60, 8, 8);
+    this._paintVertexDirt(gndGeo, { isFloor: true });
+    const gnd = new THREE.Mesh(gndGeo, this.mats.dirt);
     gnd.rotation.x = -Math.PI / 2;
     this.menuGroup.add(gnd);
     for (let i = 0; i < 6; i++) {
@@ -564,8 +574,12 @@ class GameClient {
     this.propMeshes.clear();
     this.playerMeshes.clear();
     this.zombieMeshes.clear();
+    for (const d of this._dyingMeshes.values()) this.scene.remove(d.mesh);
+    this._dyingMeshes.clear();
 
-    const floor = new THREE.Mesh(new THREE.PlaneGeometry(80, map.totalLength + 40), this.mats.dirt);
+    const floorGeo = new THREE.PlaneGeometry(80, map.totalLength + 40, 12, 48);
+    this._paintVertexDirt(floorGeo, { isFloor: true });
+    const floor = new THREE.Mesh(floorGeo, this.mats.dirt);
     floor.rotation.x = -Math.PI / 2;
     floor.position.set(0, 0, map.totalLength / 2);
     floor.receiveShadow = true;
@@ -588,6 +602,9 @@ class GameClient {
       const geo = sample.mat === 'tree'
         ? new THREE.CylinderGeometry(sample.sx * 0.35, sample.sx * 0.55, sample.sy, 7)
         : new THREE.BoxGeometry(sample.sx, sample.sy, sample.sz);
+      if (sample.mat === 'stone' || sample.id?.startsWith('cwall_')) {
+        this._paintVertexDirt(geo, { sx: sample.sx, sy: sample.sy, sz: sample.sz });
+      }
 
       if (group.length >= 4) {
         const inst = new THREE.InstancedMesh(geo, mat, group.length);
@@ -621,7 +638,7 @@ class GameClient {
           this.scene.add(crown);
           this.decorMeshes.push(crown);
         } else if (w.id.startsWith('house_')) {
-          const roof = new THREE.Mesh(new THREE.ConeGeometry(Math.max(w.sx, w.sz) * 0.72, 2.9, 4), this.mats.stone);
+          const roof = new THREE.Mesh(new THREE.ConeGeometry(Math.max(w.sx, w.sz) * 0.72, 2.9, 4), this.mats.roof);
           roof.position.set(w.x, w.y + w.sy / 2 + 1.4, w.z);
           roof.rotation.y = Math.PI / 4;
           const win = new THREE.Mesh(new THREE.PlaneGeometry(1.1, 1.3), new THREE.MeshBasicMaterial({ color: 0xffb347 }));
@@ -635,6 +652,7 @@ class GameClient {
           for (let bx = -w.sx / 2 + 1; bx < w.sx / 2; bx += 2.2) bxList.push(bx);
           if (bxList.length > 0) {
             const mGeo = new THREE.BoxGeometry(1.1, 1.0, w.sz);
+            this._paintVertexDirt(mGeo, { sx: 1.1, sy: 1.0, sz: w.sz });
             const mInst = new THREE.InstancedMesh(mGeo, this.mats.stone, bxList.length);
             mInst.castShadow = true;
             mInst.receiveShadow = true;
@@ -738,6 +756,155 @@ class GameClient {
       this.scene.add(sea, ship);
       this.decorMeshes.push(sea, ship);
     }
+
+    this._applyGarnish(map);
+  }
+
+  // WHY: Вершинный AO и пятна грязи на камне и полу убирают «стерильность» за 0 дополнительных draw calls
+  _paintVertexDirt(geo, opts = {}) {
+    const pos = geo.attributes.position;
+    const uv = geo.attributes.uv;
+    if (!pos) return;
+    const colors = new Float32Array(pos.count * 3);
+    const halfX = (opts.sx || 1) * 0.5;
+    const halfY = (opts.sy || 1) * 0.5;
+    const halfZ = (opts.sz || 1) * 0.5;
+    const noise1D = (v) => {
+      const s = Math.sin(v * 127.1 + 311.7) * 43758.5453;
+      return s - Math.floor(s);
+    };
+
+    for (let i = 0; i < pos.count; i++) {
+      let r = 1.0, g = 1.0, b = 1.0;
+      const x = pos.getX(i), y = pos.getY(i), z = pos.getZ(i);
+      const u = uv ? uv.getX(i) : x * 0.25;
+      const v = uv ? uv.getY(i) : z * 0.25;
+
+      if (opts.isFloor) {
+        if (Math.abs(x) > 10) { r *= 0.82; g *= 0.80; b *= 0.76; }
+      } else {
+        // Углы стены по XZ — темнее на 25–30% со сдвигом в тёплый тёмно-серый
+        if (Math.abs(x) >= halfX * 0.9 && Math.abs(z) >= halfZ * 0.9) {
+          r *= 0.72; g *= 0.72; b *= 0.67;
+        }
+        // У пола (низ коробки) — грязь темнее на 18%
+        if (y <= -halfY * 0.85) {
+          r *= 0.82; g *= 0.81; b *= 0.78;
+        }
+      }
+      if (noise1D(u * 3 + v * 2) > 0.4) {
+        r *= 0.9; g *= 0.9; b *= 0.88;
+      }
+      colors[i * 3] = r;
+      colors[i * 3 + 1] = g;
+      colors[i * 3 + 2] = b;
+    }
+    geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+  }
+
+  // WHY: Garnish pass (сколы, мох, паутина, пятна пола) батчится в 3 меша (+3 draw calls на всю карту) и отключается на LOW
+  _applyGarnish(map) {
+    const qLabel = String(this.quality?.ladder?.[this.quality.level]?.label || this.qualityName || 'HIGH').toUpperCase();
+    if (this.qualityName === 'LOW' || qLabel === 'LOW') return;
+
+    // 1. Сколы на каменных стенах (1–3 тёмных треугольника на углах, объединённых в 1 BufferGeometry)
+    const chipVerts = [];
+    for (const w of map.walls) {
+      if (w.mat !== 'stone' && !w.id.startsWith('cwall_')) continue;
+      const count = 1 + (Math.abs(Math.round(w.x + w.z)) % 3);
+      for (let ci = 0; ci < count; ci++) {
+        const sxSign = ci % 2 === 0 ? 1 : -1;
+        const szSign = ci > 1 ? -1 : 1;
+        const cx = w.x + sxSign * (w.sx * 0.5 + 0.015);
+        const cy = w.y - w.sy * 0.25 + (ci * 0.55) % Math.max(0.5, w.sy * 0.6);
+        const cz = w.z + szSign * (w.sz * 0.5 - 0.15);
+        chipVerts.push(
+          cx, cy, cz,
+          cx, cy + 0.22, cz,
+          cx, cy + 0.06, cz - szSign * 0.24
+        );
+      }
+    }
+    if (chipVerts.length > 0) {
+      const chipGeo = new THREE.BufferGeometry();
+      chipGeo.setAttribute('position', new THREE.Float32BufferAttribute(chipVerts, 3));
+      const chipMat = new THREE.MeshBasicMaterial({ color: 0x2a2620, side: THREE.DoubleSide });
+      const chipMesh = new THREE.Mesh(chipGeo, chipMat);
+      this.scene.add(chipMesh);
+      this.decorMeshes.push(chipMesh);
+    }
+
+    // 2. Стыки стен (bounding box XZ пересекаются) -> мох у пола и паутина под потолком (в 30% высоких углов)
+    const mossMatrices = [];
+    const webMatrices = [];
+    const dummy = new THREE.Object3D();
+    const margin = 0.45;
+    const walls = map.walls.filter((w) => w.mat !== 'tree');
+    for (let i = 0; i < walls.length; i++) {
+      const a = walls[i];
+      const ax0 = a.x - a.sx * 0.5 - margin, ax1 = a.x + a.sx * 0.5 + margin;
+      const az0 = a.z - a.sz * 0.5 - margin, az1 = a.z + a.sz * 0.5 + margin;
+      for (let j = i + 1; j < walls.length; j++) {
+        const b = walls[j];
+        const bx0 = b.x - b.sx * 0.5 - margin, bx1 = b.x + b.sx * 0.5 + margin;
+        const bz0 = b.z - b.sz * 0.5 - margin, bz1 = b.z + b.sz * 0.5 + margin;
+        if (ax0 <= bx1 && ax1 >= bx0 && az0 <= bz1 && az1 >= bz0) {
+          const jx = (Math.max(ax0, bx0) + Math.min(ax1, bx1)) * 0.5;
+          const jz = (Math.max(az0, bz0) + Math.min(az1, bz1)) * 0.5;
+          const rotA = a.sx > a.sz ? 0 : Math.PI * 0.5;
+          const rotB = b.sx > b.sz ? 0 : Math.PI * 0.5;
+          for (const ry of [rotA, rotB]) {
+            dummy.position.set(jx, 0.3, jz);
+            dummy.rotation.set(0, ry, 0);
+            dummy.scale.set(1, 1, 1);
+            dummy.updateMatrix();
+            mossMatrices.push(dummy.matrix.clone());
+          }
+          const minSy = Math.min(a.sy, b.sy);
+          if (minSy > 3.0 && Math.random() < 0.3) {
+            dummy.position.set(jx, minSy - 0.35, jz);
+            dummy.rotation.set(0, rotA + Math.PI * 0.25, 0);
+            dummy.scale.set(1, 1, 1);
+            dummy.updateMatrix();
+            webMatrices.push(dummy.matrix.clone());
+          }
+        }
+      }
+    }
+
+    if (mossMatrices.length > 0) {
+      const mossGeo = new THREE.PlaneGeometry(0.4, 0.6);
+      const mossMat = new THREE.MeshBasicMaterial({
+        map: createMossTexture(), transparent: true, opacity: 0.7, depthWrite: false, side: THREE.DoubleSide
+      });
+      const mossInst = new THREE.InstancedMesh(mossGeo, mossMat, mossMatrices.length);
+      for (let i = 0; i < mossMatrices.length; i++) mossInst.setMatrixAt(i, mossMatrices[i]);
+      mossInst.instanceMatrix.needsUpdate = true;
+      mossInst.instanceMatrix.setUsage(THREE.StaticDrawUsage);
+      this.scene.add(mossInst);
+      this.decorMeshes.push(mossInst);
+    }
+
+    if (webMatrices.length > 0) {
+      const webGeo = new THREE.PlaneGeometry(0.5, 0.5);
+      const webMat = new THREE.MeshBasicMaterial({
+        map: createCobwebTexture(), transparent: true, opacity: 0.55, depthWrite: false, side: THREE.DoubleSide
+      });
+      const webInst = new THREE.InstancedMesh(webGeo, webMat, webMatrices.length);
+      for (let i = 0; i < webMatrices.length; i++) webInst.setMatrixAt(i, webMatrices[i]);
+      webInst.instanceMatrix.needsUpdate = true;
+      webInst.instanceMatrix.setUsage(THREE.StaticDrawUsage);
+      this.scene.add(webInst);
+      this.decorMeshes.push(webInst);
+    }
+
+    // 3. Пятна грязи, луж и старого вина на полу через BloodDecalPool (0 доп. draw calls)
+    const stainColors = [0x3a2a1a, 0x2a241c, 0x3b1b22];
+    for (let i = 0; i < 24; i++) {
+      const sx = (Math.random() - 0.5) * 20;
+      const sz = 6 + Math.random() * (map.totalLength - 14);
+      this.bloodPool.spawn(sx, sz, stainColors[i % stainColors.length]);
+    }
   }
 
   _onBowEvent(ev) {
@@ -818,7 +985,9 @@ class GameClient {
       this.trajLine.visible = false;
       const basePx = this.input.weaponMode === 'ranged' ? (moving ? 22 : 16) : 11;
       cross.style.setProperty('--spread', `${basePx}px`);
-      cross.style.setProperty('--ret-color', 'rgba(255, 232, 190, 0.85)');
+      const parryWin = this.input.blockHeld && this.input.blockAge < 0.35;
+      const counterReady = performance.now() < this.parryBuffUntil;
+      cross.style.setProperty('--ret-color', (parryWin || counterReady) ? '#ffd84d' : 'rgba(255, 232, 190, 0.85)');
     }
     if (this.input.weaponMode === 'melee' && this.input.meleeHoldStart > 0) {
       const prog = this.input.meleeHoldProgress;
@@ -889,8 +1058,10 @@ class GameClient {
         this.fpRig.userData.swingPhase = 0.001;
       }
     }
+    const perfectCounter = type === 'melee' && performance.now() < this.parryBuffUntil;
+    if (perfectCounter) this.parryBuffUntil = 0;
     this.net.sendAction({
-      type, slot, heavy: slot === 'heavy',
+      type, slot, heavy: slot === 'heavy', perfectCounter,
       origin: [this.net.localPos.x, this.net.localPos.y + 0.6, this.net.localPos.z],
       dir: [dir.x, dir.y, dir.z]
     });
@@ -978,9 +1149,22 @@ class GameClient {
         if (fwdX * hx + fwdZ * hz < 0) hitDir = 'back';
       }
       triggerFlinch(targetMesh, weight, { dir: hitDir });
+      // Под-пакет C.3: накопительные пятна крови только на союзниках и боссе-Палаче
+      if (targetMesh && ((ev.isPlayer && ev.targetId !== this.net.selfId) || (!ev.isPlayer && targetMesh.userData.rig?.type === 'executioner'))) {
+        _tmpHitPt.set(ev.x, ev.y, ev.z);
+        _tmpHitNorm.set(ev.x - targetMesh.position.x, 0.15, ev.z - targetMesh.position.z);
+        if (_tmpHitNorm.lengthSq() < 0.001) _tmpHitNorm.set(0, 0, 1);
+        else _tmpHitNorm.normalize();
+        applyBloodDecal(targetMesh, _tmpHitPt, _tmpHitNorm, ev.dmg >= 40 ? 1.25 : 1.0);
+      }
 
       const distToMe = Math.hypot(ev.x - this.net.localPos.x, ev.z - this.net.localPos.z);
       if (ev.isPlayer && ev.targetId === this.net.selfId) {
+        if (ev.blocked) {
+          const perfect = this.input.blockAge < 0.35;
+          // TODO(gemini): при необходимости расширить серверный обработчик parry_attempt поверх текущей проверки в _damagePlayer
+          this.net.sendAction({ type: 'parry_attempt', perfect });
+        }
         this.damageFlash = 1.0;
         this.audio.duck(0.6, 0.7);
         this.feel.trigger('player_hit', { dirX: (Math.random() - 0.5) * 2, dirY: -0.6 });
@@ -997,7 +1181,7 @@ class GameClient {
         }
       } else if (!ev.isPlayer && distToMe < 4.5) {
         const isHeavy = this.myMeleeWeapon === 'axe' || this.myMeleeWeapon === 'mace';
-        this.feel.trigger(isHeavy ? 'melee_heavy' : 'melee_light', { weapon: this.myMeleeWeapon });
+        this.feel.trigger(isHeavy ? 'melee_heavy' : 'melee_light', { weapon: this.myMeleeWeapon, material: mat });
       } else if (!ev.isPlayer && distToMe >= 4.5 && distToMe < 45) {
         this.feel.trigger('ranged_hit');
       }
@@ -1032,14 +1216,17 @@ class GameClient {
       this._showBanner('ЭВАКУАЦИЯ! ДЕРЖИТЕСЬ 35 СЕКУНД!');
       this.particles.smoke(ev.x, ev.y + 1, ev.z, { count: 12, rise: 2.2 });
       this.particles.fireWisp(ev.x, ev.y + 1, ev.z, { count: 10 });
-    } else if (ev.kind === 'parry') {
+    } else if (ev.kind === 'parry' || ev.kind === 'perfect_block') {
       this.audio.playParry(ev.x, ev.y, ev.z);
+      this.audio.play3D('parry_perfect', ev.x, ev.y, ev.z);
       this.particles.spark(ev.x, ev.y, ev.z, { count: 22, color: 0xffe680, speed: 7, life: 0.45 });
       if (ev.playerId === this.net.selfId) {
-        this.feel.trigger('parry');
-        this._showBanner('ПАРИРОВАНИЕ! Критический ответ!');
+        this.parryBuffUntil = performance.now() + 800;
+        this.feel.trigger('parry_perfect');
+        this._showBanner('ИДЕАЛЬНОЕ ПАРИРОВАНИЕ! Контр-удар ×1.8!');
       }
     } else if (ev.kind === 'explosion') {
+      this._lastExplosion.x = ev.x; this._lastExplosion.z = ev.z; this._lastExplosion.t = performance.now();
       this.audio.play3D('fire', ev.x, ev.y, ev.z);
       this.particles.fireWisp(ev.x, ev.y + 0.5, ev.z, { count: 28 });
       this.particles.smoke(ev.x, ev.y + 0.8, ev.z, { count: 16, rise: 2.4 });
@@ -1253,6 +1440,11 @@ class GameClient {
       const pNoTrail = pDist2 > lodCfg.mid * lodCfg.mid;
       if (pNoTrail && mesh.userData.rig?.swingTrail) mesh.userData.rig.swingTrail.visible = false;
 
+      if (pNext.state === 'alive' && (mesh.userData._prevLifeState === 'downed' || mesh.userData._prevLifeState === 'dead')) {
+        clearBloodDecals(mesh);
+      }
+      mesh.userData._prevLifeState = pNext.state;
+
       animateCharacter(
         mesh,
         {
@@ -1260,6 +1452,8 @@ class GameClient {
           blocking: pNext.blocking,
           rolling: pNext.rolling,
           drawing: isSelf && this.bowDrawing ? this.bowCharge : 0,
+          isSelf,
+          weaponMode: 'melee',
           lookAt: null,
           groundY: 0,
           lodNoTrail: pNoTrail
@@ -1337,6 +1531,7 @@ class GameClient {
           maxHp: zNext.maxHp,
           stunned: zNext.stunned,
           attackWindup: zNext.attackWindup ?? 0,
+          idleAllowed: nearestDist2 >= 225 && zNext.hp > 0.3 * zNext.maxHp,
           lookAt: lookAtArg,
           groundY: zNext.type === 'executioner' ? this._getGroundY(mesh.position.z, bridgeProgress) : undefined,
           lodSimple,
@@ -1349,21 +1544,40 @@ class GameClient {
         this.particles.emit(mesh.position.x, mesh.position.y + 0.6, mesh.position.z, 1, 0xff6600, 1.5, -2, 0.4);
       }
     }
-    // WHY: Умершие зомби передаются в ZombieCorpseManager (ragdoll-lite + dissolve) вместо мгновенного исчезновения
+    // WHY: Умершие зомби сначала проигрывают 0.85 с коллапс в _dyingMeshes, затем без рывка позы переходят в ZombieCorpseManager
+    const nowMs = performance.now();
     for (const [id, m] of this.zombieMeshes.entries()) {
       if (!activeZ.has(id)) {
-        const dx = m.position.x - this.net.localPos.x;
-        const dz = m.position.z - this.net.localPos.z;
+        const fromExpl = (nowMs - this._lastExplosion.t) < 280;
+        const ox = fromExpl ? this._lastExplosion.x : this.net.localPos.x;
+        const oz = fromExpl ? this._lastExplosion.z : this.net.localPos.z;
+        const dx = m.position.x - ox;
+        const dz = m.position.z - oz;
         const d = Math.hypot(dx, dz) || 1;
         const zName = CONFIG.ZOMBIES[m.userData.rig?.type]?.name || 'Нежить';
         this._pushKillFeed(`Отряд ⚔ ${zName}`);
-        if (d < 3.0) this.feel.trigger('zombie_death_near');
-        this.particles.blood(m.position.x, m.position.y + 0.6, m.position.z, { count: 24 });
-        this.particles.dust(m.position.x, 0.2, m.position.z, { count: 8 });
-        this.particles.smoke(m.position.x, 0.5, m.position.z, { count: 3 });
+        if (Math.hypot(m.position.x - this.net.localPos.x, m.position.z - this.net.localPos.z) < 3.0) {
+          this.feel.trigger('zombie_death_near');
+        }
+        this.particles.blood(m.position.x, m.position.y + 0.6, m.position.z, { count: 8 });
+        this.particles.dust(m.position.x, 0.2, m.position.z, { count: 6 });
+        this.particles.smoke(m.position.x, 0.5, m.position.z, { count: 2 });
         this.audio.playZombieDeath(m.userData.rig?.type || 'peasant', m.position.x, m.position.y, m.position.z);
-        this.corpses.spawnFromMesh(m, (dx / d) * 4.5, (dz / d) * 4.5);
+        triggerDeath(m, { dirX: dx / d, dirZ: dz / d });
+        this._dyingMeshes.set(id, { mesh: m, vx: (dx / d) * 1.6, vz: (dz / d) * 1.6, t: 0, bloodSpawned: false });
         this.zombieMeshes.delete(id);
+      }
+    }
+    for (const [id, entry] of this._dyingMeshes.entries()) {
+      entry.t += dt;
+      animateCharacter(entry.mesh, { lifeState: 'dying' }, dt, this.camera.position);
+      if (entry.t >= 0.35 && !entry.bloodSpawned) {
+        entry.bloodSpawned = true;
+        this.bloodPool.spawn(entry.mesh.position.x, entry.mesh.position.z);
+      }
+      if (entry.t >= 0.85) {
+        this.corpses.spawnFromMesh(entry.mesh, entry.vx, entry.vz, true);
+        this._dyingMeshes.delete(id);
       }
     }
 
@@ -1611,6 +1825,7 @@ class GameClient {
 
     if (this.playing) {
       const sample = this.input.sample();
+      sample.rangedDrawing = this.bowDrawing;
       this.net.sendInput(sample, rawDt);
       const interp = this.net.getInterpolatedState();
       if (interp) this._syncSceneFromInterp(interp, visDt);

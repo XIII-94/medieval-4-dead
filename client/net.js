@@ -11,7 +11,9 @@ export class NetClient {
     this.snapshots = [];
     this.inputSeq = 0;
     this.pendingInputs = [];
-    this.localPos = { x: 0, y: 1.4, z: 4 };
+    this.localPos = { x: 0, y: CONFIG.PHYSICS.PLAYER_HALF_HEIGHT + CONFIG.PHYSICS.PLAYER_RADIUS, z: 4 };
+    this.localVel = { x: 0, y: 0, z: 0 };
+    this.localOnGround = true;
 
     this.socket.on(MSG.ROOM_STATE, (d) => handlers.onRoomState(d));
     this.socket.on(MSG.GAME_INIT, (d) => {
@@ -57,42 +59,130 @@ export class NetClient {
     this.socket.emit(MSG.ACTION, { ...action, clientTime: Date.now() });
   }
 
-  _applyPrediction(pkt) {
+  _applyFriction(vel, dt, onGround) {
+    if (!onGround) return;
+    const P = CONFIG.PHYSICS;
+    const stopSpeed = P.sv_stopspeed * P.unitToMeter;
+    const speed = Math.hypot(vel.x, vel.z);
+    if (speed < 0.01) { vel.x = 0; vel.z = 0; return; }
+    // WHY: Зеркальная клиентская CGameMovement::Friction для нулевого input-lag
+    const control = speed < stopSpeed ? stopSpeed : speed;
+    const drop = control * P.sv_friction * dt;
+    const newSpeed = Math.max(0, speed - drop);
+    const mult = newSpeed / speed;
+    vel.x *= mult;
+    vel.z *= mult;
+  }
+
+  _accelerate(vel, wishX, wishZ, wishSpeed, accel, dt) {
+    const currentSpeed = vel.x * wishX + vel.z * wishZ;
+    const addSpeed = wishSpeed - currentSpeed;
+    if (addSpeed <= 0) return;
+    let accelSpeed = accel * dt * wishSpeed;
+    if (accelSpeed > addSpeed) accelSpeed = addSpeed;
+    vel.x += accelSpeed * wishX;
+    vel.z += accelSpeed * wishZ;
+  }
+
+  _stepSourcePhysics(pos, vel, onGround, pkt) {
+    const P = CONFIG.PHYSICS;
+    const dt = pkt.dt || 0.016;
+    const scale = P.unitToMeter;
+    const maxSpeed = P.sv_maxspeed * scale;
+    const jumpVel = P.sv_jumpvelocity * scale;
+    const gravity = P.sv_gravity * scale;
+    const minY = P.PLAYER_HALF_HEIGHT + P.PLAYER_RADIUS;
+
     const sin = Math.sin(pkt.yaw);
     const cos = Math.cos(pkt.yaw);
-    let mx = pkt.moveX * cos - pkt.moveZ * sin;
-    let mz = -pkt.moveX * sin - pkt.moveZ * cos;
-    const mag = Math.hypot(mx, mz);
-    if (mag > 0.001) { mx /= mag; mz /= mag; }
-    const speed = pkt.roll ? CONFIG.PHYSICS.ROLL_SPEED : pkt.sprint ? CONFIG.PHYSICS.PLAYER_SPEED * CONFIG.PHYSICS.PLAYER_SPRINT_MULT : CONFIG.PHYSICS.PLAYER_SPEED;
-    this.localPos.x += mx * speed * pkt.dt;
-    this.localPos.z += mz * speed * pkt.dt;
+    let wx = pkt.moveX * cos - pkt.moveZ * sin;
+    let wz = -pkt.moveX * sin - pkt.moveZ * cos;
+    const wLen = Math.hypot(wx, wz);
+    let wishSpeed = 0;
+    if (wLen > 0.001) {
+      wx /= wLen; wz /= wLen;
+      wishSpeed = maxSpeed;
+      if (pkt.sprint && !pkt.block && !pkt.rangedDrawing) wishSpeed *= P.PLAYER_SPRINT_MULT;
+      if (pkt.block) wishSpeed *= 0.55;
+      if (pkt.rangedDrawing) wishSpeed *= 0.6;
+    }
+
+    if (pkt.roll) {
+      const rx = wLen > 0.001 ? wx : -sin;
+      const rz = wLen > 0.001 ? wz : -cos;
+      vel.x = rx * P.ROLL_SPEED;
+      vel.z = rz * P.ROLL_SPEED;
+    } else {
+      this._applyFriction(vel, dt, onGround);
+      if (onGround) {
+        this._accelerate(vel, wx, wz, wishSpeed, P.sv_accelerate, dt);
+      } else {
+        const airWish = Math.min(wishSpeed, 30 * scale);
+        this._accelerate(vel, wx, wz, airWish, P.sv_airaccelerate, dt);
+        const horiz = Math.hypot(vel.x, vel.z);
+        if (horiz > maxSpeed) {
+          const k = maxSpeed / horiz;
+          vel.x *= k; vel.z *= k;
+        }
+      }
+    }
+
+    // WHY: Предиктивный прыжок стартует мгновенно на клиенте без ожидания RTT до сервера
+    if (pkt.jump && onGround) {
+      vel.y = jumpVel;
+      onGround = false;
+    }
+    if (!onGround) {
+      vel.y -= gravity * dt;
+      const maxV = P.sv_maxvelocity * scale;
+      if (vel.y < -maxV) vel.y = -maxV;
+    }
+
+    pos.x += vel.x * dt;
+    pos.y += vel.y * dt;
+    pos.z += vel.z * dt;
+    if (pos.y <= minY) {
+      pos.y = minY;
+      if (vel.y < 0) vel.y = 0;
+      onGround = true;
+    }
+    return onGround;
+  }
+
+  _applyPrediction(pkt) {
+    this.localOnGround = this._stepSourcePhysics(this.localPos, this.localVel, this.localOnGround, pkt);
   }
 
   _reconcileLocal(snap) {
     const me = snap.players.find((p) => p.id === this.selfId);
     if (!me) return;
     this.pendingInputs = this.pendingInputs.filter((i) => i.seq > me.ackSeq);
-    let px = me.x, pz = me.z;
-    for (const pkt of this.pendingInputs) {
-      const sin = Math.sin(pkt.yaw), cos = Math.cos(pkt.yaw);
-      let mx = pkt.moveX * cos - pkt.moveZ * sin;
-      let mz = -pkt.moveX * sin - pkt.moveZ * cos;
-      const mag = Math.hypot(mx, mz);
-      if (mag > 0.001) { mx /= mag; mz /= mag; }
-      const speed = pkt.sprint ? CONFIG.PHYSICS.PLAYER_SPEED * CONFIG.PHYSICS.PLAYER_SPRINT_MULT : CONFIG.PHYSICS.PLAYER_SPEED;
-      px += mx * speed * pkt.dt;
-      pz += mz * speed * pkt.dt;
+
+    const pos = { x: me.x, y: me.y, z: me.z };
+    const vel = { x: me.vx ?? 0, y: me.vy ?? 0, z: me.vz ?? 0 };
+    let onGround = me.onGround !== undefined ? me.onGround : true;
+    for (let i = 0; i < this.pendingInputs.length; i++) {
+      onGround = this._stepSourcePhysics(pos, vel, onGround, this.pendingInputs[i]);
     }
-    const err = Math.hypot(px - this.localPos.x, pz - this.localPos.z);
-    if (err > 2.2) {
-      this.localPos.x = me.x;
-      this.localPos.z = me.z;
+
+    const err = Math.hypot(pos.x - this.localPos.x, pos.y - this.localPos.y, pos.z - this.localPos.z);
+    if (err > 0.5) {
+      this.localPos.x = pos.x;
+      this.localPos.y = pos.y;
+      this.localPos.z = pos.z;
+      this.localVel.x = vel.x;
+      this.localVel.y = vel.y;
+      this.localVel.z = vel.z;
+      this.localOnGround = onGround;
     } else {
-      this.localPos.x += (px - this.localPos.x) * 0.25;
-      this.localPos.z += (pz - this.localPos.z) * 0.25;
+      this.localPos.x += (pos.x - this.localPos.x) * 0.15;
+      this.localPos.y += (pos.y - this.localPos.y) * 0.15;
+      this.localPos.z += (pos.z - this.localPos.z) * 0.15;
+      this.localVel.x += (vel.x - this.localVel.x) * 0.2;
+      this.localVel.y += (vel.y - this.localVel.y) * 0.2;
+      this.localVel.z += (vel.z - this.localVel.z) * 0.2;
+      this.localOnGround = onGround;
     }
-    this.localPos.y += (me.y - this.localPos.y) * 0.35;
   }
 
   getInterpolatedState() {

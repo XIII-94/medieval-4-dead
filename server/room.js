@@ -164,8 +164,12 @@ export class GameRoom {
       p.reviveProg = 0;
       p.grabbedBy = null;
       p.x = (idx - 1.5) * 2.0;
-      p.y = 1.4;
+      p.y = CONFIG.PHYSICS.PLAYER_HALF_HEIGHT + CONFIG.PHYSICS.PLAYER_RADIUS;
       p.z = spawnBaseZ;
+      p.vel = { x: 0, y: 0, z: 0 };
+      p.onGround = true;
+      p.rangedDrawing = false;
+      p.jumpAckSeq = 0;
       this.physics.createCharacterBody(
         p.id, 'player', p.x, p.y, p.z,
         CONFIG.PHYSICS.PLAYER_RADIUS, CONFIG.PHYSICS.PLAYER_HALF_HEIGHT
@@ -201,7 +205,8 @@ export class GameRoom {
       sprint: !!data.sprint,
       roll: !!data.roll,
       block: !!data.block,
-      interact: !!data.interact
+      interact: !!data.interact,
+      rangedDrawing: !!data.rangedDrawing
     };
     p.ackSeq = data.seq || p.ackSeq;
     if (p.input.jump) p.jumpBufTimer = CONFIG.PHYSICS.JUMP_BUFFER;
@@ -252,7 +257,7 @@ export class GameRoom {
       if (dot < Math.cos(w.arc)) continue;
       const armorEff = Math.max(0, CONFIG.ZOMBIES[z.type].armor - (isHeavy ? 0.3 : 0));
       const baseDmg = calcMeleeDamage(p.melee, p.cls, armorEff, riposte);
-      const dmg = Math.round(baseDmg * (p.dmgBonus || 1) * (isHeavy ? 1.65 : 1.0));
+      const dmg = Math.round(baseDmg * (p.dmgBonus || 1) * (isHeavy ? 1.65 : 1.0) * (riposte ? 1.8 : 1.0));
       const kb = w.knockback * (isHeavy ? 1.8 : 1.0);
       if (z.type !== 'executioner') { z.stunned = Math.max(z.stunned, isHeavy ? 0.65 : 0.32); z.windup = 0; }
       this._damageZombie(z, dmg, p.id, { x: (dx / (d || 1)) * kb, z: (dz / (d || 1)) * kb }, riposte);
@@ -544,7 +549,8 @@ export class GameRoom {
     let finalDmg = Math.max(1, Math.round(dmg * diffDmg * (1 - clsArmor)));
     if (p.blocking && p.hasShield && p.stamina > 8) {
       // Идеальное парирование (окно 220 мс с момента поднятия щита)
-      if (this.serverTime - p.blockStartTime <= 0.22) {
+      // WHY: Окно идеального парирования 0.35 с синхронизировано с client InputManager.blockAge
+      if (this.serverTime - p.blockStartTime <= 0.35) {
         p.riposteUntil = this.serverTime + 1.4;
         for (const z of this.zombies.values()) {
           if (dist2D(p.x, p.z, z.x, z.z) < 3.4) z.stunned = Math.max(z.stunned, 2.2);
@@ -560,11 +566,13 @@ export class GameRoom {
     if (this.players.size === 1) finalDmg = Math.max(1, Math.round(finalDmg * 0.7));
     p.hp -= finalDmg;
     this.director.onTeamDamaged(finalDmg);
-    this.broadcastEvent({ kind: 'hit', targetId: p.id, x: p.x, y: p.y + 0.6, z: p.z, dmg: finalDmg, isPlayer: true });
+    this.broadcastEvent({ kind: 'hit', targetId: p.id, x: p.x, y: p.y + 0.6, z: p.z, dmg: finalDmg, isPlayer: true, blocked: !!(p.blocking && p.hasShield) });
 
-    if (knockback) {
-      const rb = this.physics.bodies.get(p.id);
-      if (rb) rb.applyImpulse({ x: knockback.x, y: 2.5, z: knockback.z }, true);
+    if (knockback && p.vel) {
+      p.vel.x += knockback.x * 0.35;
+      p.vel.y = Math.max(p.vel.y, 2.5);
+      p.vel.z += knockback.z * 0.35;
+      p.onGround = false;
     }
 
     if (p.hp <= 0) {
@@ -669,15 +677,18 @@ export class GameRoom {
     p.rollCd = Math.max(0, p.rollCd - dt);
     p.jumpBufTimer = Math.max(0, p.jumpBufTimer - dt);
 
+    if (!p.vel) p.vel = { x: 0, y: 0, z: 0 };
+    if (p.onGround === undefined) p.onGround = true;
+
     if (p.state === 'dead') {
-      rb.setLinvel({ x: 0, y: 0, z: 0 }, true);
+      p.vel.x = 0; p.vel.y = 0; p.vel.z = 0;
       return;
     }
 
     if (p.state === 'downed') {
       p.hp -= CONFIG.SURVIVAL.DOWNED_BLEED_PER_SEC * dt;
       if (p.hp <= 0) { p.state = 'dead'; p.hp = 0; }
-      rb.setLinvel({ x: 0, y: rb.linvel().y, z: 0 }, true);
+      p.vel.x = 0; p.vel.z = 0;
       return;
     }
 
@@ -705,16 +716,17 @@ export class GameRoom {
         const dx = monk.x - p.x;
         const dz = monk.z - p.z;
         const d = Math.hypot(dx, dz) || 1;
-        rb.setLinvel({ x: (dx / d) * CONFIG.ZOMBIES.monk.dragSpeed, y: rb.linvel().y, z: (dz / d) * CONFIG.ZOMBIES.monk.dragSpeed }, true);
+        p.vel.x = (dx / d) * CONFIG.ZOMBIES.monk.dragSpeed;
+        p.vel.z = (dz / d) * CONFIG.ZOMBIES.monk.dragSpeed;
+        const gRes = this._resolveCollisions(p, { x: p.x, y: p.y, z: p.z }, { x: p.x + p.vel.x * dt, y: p.y, z: p.z + p.vel.z * dt }, p.vel);
+        p.x = gRes.x; p.y = gRes.y; p.z = gRes.z; p.onGround = gRes.onGround;
         return;
       }
     }
 
-    const grounded = this.physics.isGrounded(rb, CONFIG.PHYSICS.PLAYER_HALF_HEIGHT, CONFIG.PHYSICS.PLAYER_RADIUS);
-    p.coyoteTimer = grounded ? CONFIG.PHYSICS.COYOTE_TIME : Math.max(0, p.coyoteTimer - dt);
-
     p.yaw = p.input.yaw;
     p.pitch = p.input.pitch;
+    p.rangedDrawing = !!p.input.rangedDrawing;
     const nextBlock = p.input.block && p.hasShield && p.stamina > 5 && !p.rolling;
     if (nextBlock && !p.blocking) p.blockStartTime = this.serverTime;
     p.blocking = nextBlock;
@@ -742,34 +754,137 @@ export class GameRoom {
       this.broadcastEvent({ kind: 'sound', sound: 'step', x: p.x, y: p.y, z: p.z });
     }
 
-    const sin = Math.sin(p.yaw);
-    const cos = Math.cos(p.yaw);
-    let moveX = p.input.moveX * cos - p.input.moveZ * sin;
-    let moveZ = -p.input.moveX * sin - p.input.moveZ * cos;
-    const mag = Math.hypot(moveX, moveZ);
-    if (mag > 0.001) { moveX /= mag; moveZ /= mag; }
-
-    let speed = CONFIG.PHYSICS.PLAYER_SPEED;
     if (p.rolling) {
       p.rollTimer -= dt;
       if (p.rollTimer <= 0) p.rolling = false;
-      speed = CONFIG.PHYSICS.ROLL_SPEED;
-      if (mag < 0.01) { moveX = -sin; moveZ = -cos; }
-    } else if (p.blocking) {
-      speed *= 0.55;
-    } else if (p.input.sprint && p.stamina > 10 && mag > 0.1) {
-      speed *= CONFIG.PHYSICS.PLAYER_SPRINT_MULT;
-      p.stamina = Math.max(0, p.stamina - 14 * dt);
+      const sin = Math.sin(p.yaw);
+      const cos = Math.cos(p.yaw);
+      let rx = p.input.moveX * cos - p.input.moveZ * sin;
+      let rz = -p.input.moveX * sin - p.input.moveZ * cos;
+      const rMag = Math.hypot(rx, rz);
+      if (rMag > 0.001) { rx /= rMag; rz /= rMag; } else { rx = -sin; rz = -cos; }
+      p.vel.x = rx * CONFIG.PHYSICS.ROLL_SPEED;
+      p.vel.z = rz * CONFIG.PHYSICS.ROLL_SPEED;
+      const rRes = this._resolveCollisions(
+        p,
+        { x: p.x, y: p.y, z: p.z },
+        { x: p.x + p.vel.x * dt, y: p.y + p.vel.y * dt, z: p.z + p.vel.z * dt },
+        p.vel
+      );
+      p.x = rRes.x; p.y = rRes.y; p.z = rRes.z; p.onGround = rRes.onGround;
+      return;
     }
 
-    let vy = rb.linvel().y;
-    if (p.jumpBufTimer > 0 && p.coyoteTimer > 0) {
-      vy = CONFIG.PHYSICS.JUMP_SPEED;
+    this._updatePlayerMovement(p, dt, p.input);
+  }
+
+  _applyFriction(vel, dt, onGround) {
+    if (!onGround) return;
+    const P = CONFIG.PHYSICS;
+    const stopSpeed = P.sv_stopspeed * P.unitToMeter;
+    const speed = Math.hypot(vel.x, vel.z);
+    if (speed < 0.01) {
+      vel.x = 0;
+      vel.z = 0;
+      return;
+    }
+    // WHY: Точная формула CGameMovement::Friction — при скорости ниже sv_stopspeed торможение идёт с постоянным control
+    const control = speed < stopSpeed ? stopSpeed : speed;
+    const drop = control * P.sv_friction * dt;
+    let newSpeed = speed - drop;
+    if (newSpeed < 0) newSpeed = 0;
+    const mult = newSpeed / speed;
+    vel.x *= mult;
+    vel.z *= mult;
+  }
+
+  _accelerate(vel, wishDir, wishSpeed, accel, dt) {
+    // WHY: Точная проекция CGameMovement::Accelerate — ограничивает только составляющую скорости вдоль wishDir
+    const currentSpeed = vel.x * wishDir.x + vel.z * wishDir.z;
+    const addSpeed = wishSpeed - currentSpeed;
+    if (addSpeed <= 0) return;
+    let accelSpeed = accel * dt * wishSpeed;
+    if (accelSpeed > addSpeed) accelSpeed = addSpeed;
+    vel.x += accelSpeed * wishDir.x;
+    vel.z += accelSpeed * wishDir.z;
+  }
+
+  _resolveCollisions(p, curPos, newPos, vel) {
+    return this.physics.resolveCharacterMove(p.id, curPos, newPos, vel);
+  }
+
+  _updatePlayerMovement(p, dt, input) {
+    const P = CONFIG.PHYSICS;
+    const scale = P.unitToMeter;
+    const maxSpeed = P.sv_maxspeed * scale;
+    const jumpVel = P.sv_jumpvelocity * scale;
+    const gravity = P.sv_gravity * scale;
+
+    // 1. Мировое желаемое направление (нормализованное по yaw)
+    const sin = Math.sin(p.yaw);
+    const cos = Math.cos(p.yaw);
+    let wx = input.moveX * cos - input.moveZ * sin;
+    let wz = -input.moveX * sin - input.moveZ * cos;
+    const wLen = Math.hypot(wx, wz);
+    let wishSpeed = 0;
+    if (wLen > 0.001) {
+      wx /= wLen;
+      wz /= wLen;
+      wishSpeed = maxSpeed;
+      if (input.sprint && p.stamina > 10 && !p.blocking && !p.rangedDrawing) {
+        wishSpeed *= P.PLAYER_SPRINT_MULT;
+        p.stamina = Math.max(0, p.stamina - 14 * dt);
+      }
+      if (p.blocking) wishSpeed *= 0.55;
+      if (p.rangedDrawing) wishSpeed *= 0.6;
+    }
+
+    // 2. Трение (только на земле)
+    const onGround = !!p.onGround;
+    this._applyFriction(p.vel, dt, onGround);
+
+    // 3. Ускорение (земля / воздух с Source airWish = 30 u/s и клампом до maxSpeed)
+    if (onGround) {
+      this._accelerate(p.vel, { x: wx, z: wz }, wishSpeed, P.sv_accelerate, dt);
+    } else {
+      // WHY: В воздухе wishSpeed клампится до 30 u/s (Source), давая смену направления без bhop-разгона
+      const airWish = Math.min(wishSpeed, 30 * scale);
+      this._accelerate(p.vel, { x: wx, z: wz }, airWish, P.sv_airaccelerate, dt);
+      const horiz = Math.hypot(p.vel.x, p.vel.z);
+      if (horiz > maxSpeed) {
+        const k = maxSpeed / horiz;
+        p.vel.x *= k;
+        p.vel.z *= k;
+      }
+    }
+
+    // 4. Прыжок (строго с земли, двойной прыжок в воздухе невозможен)
+    if ((input.jump || p.jumpBufTimer > 0) && onGround) {
+      p.vel.y = jumpVel;
+      p.onGround = false;
       p.jumpBufTimer = 0;
-      p.coyoteTimer = 0;
+      p.jumpAckSeq = p.ackSeq;
     }
 
-    rb.setLinvel({ x: moveX * speed, y: vy, z: moveZ * speed }, true);
+    // 5. Source-гравитация (sv_gravity = 800 u/s²)
+    if (!p.onGround) {
+      p.vel.y -= gravity * dt;
+      const maxV = P.sv_maxvelocity * scale;
+      if (p.vel.y < -maxV) p.vel.y = -maxV;
+    }
+
+    // 6. Интеграция + коллизии капсулы с step-up 0.25 м
+    const newPos = {
+      x: p.x + p.vel.x * dt,
+      y: p.y + p.vel.y * dt,
+      z: p.z + p.vel.z * dt
+    };
+    const resolved = this._resolveCollisions(p, { x: p.x, y: p.y, z: p.z }, newPos, p.vel);
+    p.x = resolved.x;
+    p.y = resolved.y;
+    p.z = resolved.z;
+    p.onGround = resolved.onGround;
+    if (p.onGround && p.vel.y < 0) p.vel.y = 0;
   }
 
   _updateBotAI(bot) {
@@ -1119,7 +1234,12 @@ export class GameRoom {
         hp: Math.ceil(p.hp), maxHp: p.maxHp, stam: Math.round(p.stamina),
         state: p.state, reviveProg: +p.reviveProg.toFixed(2),
         melee: p.melee, ranged: p.ranged, ammo: p.ammo, cons: p.cons,
-        ackSeq: p.ackSeq, blocking: p.blocking, rolling: p.rolling, grabbedBy: p.grabbedBy, gold: p.gold
+        ackSeq: p.ackSeq, blocking: p.blocking, rolling: p.rolling, grabbedBy: p.grabbedBy, gold: p.gold,
+        vx: Math.round((p.vel?.x || 0) * 100) / 100,
+        vy: Math.round((p.vel?.y || 0) * 100) / 100,
+        vz: Math.round((p.vel?.z || 0) * 100) / 100,
+        onGround: p.onGround !== false,
+        jumpAck: p.jumpAckSeq || 0
       })),
       zombies: [...this.zombies.values()].map((z) => ({
         id: z.id, type: z.type, x: +z.x.toFixed(2), y: +z.y.toFixed(2), z: +z.z.toFixed(2),

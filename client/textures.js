@@ -122,6 +122,59 @@ function buildPBRTextures(baseRGB, grain, pattern, roughBase = 0.85) {
   return { map, normalMap, roughnessMap };
 }
 
+// WHY: Процедурная alpha-текстура мха для стыков стен у пола (Пакет E.1) без внешних ассетов
+export function createMossTexture() {
+  const c = document.createElement('canvas');
+  c.width = c.height = 128;
+  const ctx = c.getContext('2d');
+  ctx.clearRect(0, 0, 128, 128);
+  const cols = ['rgba(42,68,32,0.85)', 'rgba(58,92,38,0.75)', 'rgba(28,48,22,0.9)', 'rgba(72,96,44,0.65)'];
+  for (let i = 0; i < 160; i++) {
+    const x = 16 + Math.random() * 96;
+    const y = 36 + Math.random() * 84;
+    const r = 4 + Math.random() * 14;
+    ctx.fillStyle = cols[i % cols.length];
+    ctx.beginPath();
+    ctx.arc(x, y, r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+// WHY: Процедурная alpha-текстура паутины для верхних углов высоких стен (Пакет E.1)
+export function createCobwebTexture() {
+  const c = document.createElement('canvas');
+  c.width = c.height = 128;
+  const ctx = c.getContext('2d');
+  ctx.clearRect(0, 0, 128, 128);
+  ctx.strokeStyle = 'rgba(215, 220, 228, 0.72)';
+  ctx.lineWidth = 1.2;
+  for (let i = 0; i <= 7; i++) {
+    const ang = (i / 7) * (Math.PI * 0.5);
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.lineTo(Math.cos(ang) * 124, Math.sin(ang) * 124);
+    ctx.stroke();
+  }
+  for (let r = 20; r <= 112; r += 18) {
+    ctx.beginPath();
+    for (let i = 0; i <= 7; i++) {
+      const ang = (i / 7) * (Math.PI * 0.5);
+      const sag = i > 0 && i < 7 ? r * 0.92 : r;
+      const x = Math.cos(ang) * sag;
+      const y = Math.sin(ang) * sag;
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+  }
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
 export function createMaterialLibrary() {
   const stone = buildPBRTextures([76, 82, 92], 1900, 'brick', 0.88);
   const wood = buildPBRTextures([94, 65, 42], 1500, 'plank', 0.84);
@@ -133,6 +186,10 @@ export function createMaterialLibrary() {
   return {
     stone: new THREE.MeshStandardMaterial({
       map: stone.map, normalMap: stone.normalMap, normalScale: new THREE.Vector2(0.85, 0.85),
+      roughnessMap: stone.roughnessMap, roughness: 0.9, metalness: 0.08, vertexColors: true
+    }),
+    roof: new THREE.MeshStandardMaterial({
+      map: stone.map, normalMap: stone.normalMap, normalScale: new THREE.Vector2(0.85, 0.85),
       roughnessMap: stone.roughnessMap, roughness: 0.9, metalness: 0.08
     }),
     wood: new THREE.MeshStandardMaterial({
@@ -141,7 +198,7 @@ export function createMaterialLibrary() {
     }),
     dirt: new THREE.MeshStandardMaterial({
       map: dirt.map, normalMap: dirt.normalMap, normalScale: new THREE.Vector2(0.6, 0.6),
-      roughnessMap: dirt.roughnessMap, roughness: 0.96, metalness: 0.0
+      roughnessMap: dirt.roughnessMap, roughness: 0.96, metalness: 0.0, vertexColors: true
     }),
     metal: new THREE.MeshStandardMaterial({
       map: metal.map, normalMap: metal.normalMap, normalScale: new THREE.Vector2(0.5, 0.5),

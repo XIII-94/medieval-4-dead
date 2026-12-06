@@ -8,6 +8,7 @@ export class InputManager {
     this.pitch = -0.18;
     this.pointerLocked = false;
     this.blockHeld = false;
+    this.blockStartTime = 0;
     this.rollQueued = false;
     this.jumpQueued = false;
     this.interactQueued = false;
@@ -25,6 +26,12 @@ export class InputManager {
   get meleeHoldProgress() {
     return this.meleeHoldStart > 0
       ? Math.min(1, (performance.now() - this.meleeHoldStart) / 320)
+      : 0;
+  }
+
+  get blockAge() {
+    return this.blockStartTime > 0
+      ? (performance.now() - this.blockStartTime) / 1000
       : 0;
   }
 
@@ -112,6 +119,7 @@ export class InputManager {
           this._cancelBowDraw(); // ПКМ отменяет натяжение лука как в Mount & Blade
         } else {
           this.blockHeld = true;
+          this.blockStartTime = performance.now();
         }
       }
     });
@@ -124,7 +132,7 @@ export class InputManager {
           this.onAction('melee', held > 320 ? 'heavy' : 'light');
         }
       }
-      if (e.button === 2) this.blockHeld = false;
+      if (e.button === 2) { this.blockHeld = false; this.blockStartTime = 0; }
     });
     window.addEventListener('contextmenu', (e) => e.preventDefault());
   }

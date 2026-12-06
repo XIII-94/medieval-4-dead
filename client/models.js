@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { DecalGeometry } from 'three/addons/geometries/DecalGeometry.js';
 import { CONFIG } from '/shared/config.js';
 
 // WHY: Кешируем процедурные материалы оружия/элементов, чтобы не плодить лишние shader programs на каждого зомби
@@ -18,7 +19,12 @@ const SHARED_MATS = {
   bone: new THREE.MeshStandardMaterial({ color: 0xd8d2c2, roughness: 0.86, metalness: 0.05 }),
   knightArmor: new THREE.MeshStandardMaterial({ color: 0x555d68, roughness: 0.34, metalness: 0.82 }),
   // WHY: Единый flash-материал позволяет подсвечивать конкретного зомби на 60 мс без клонирования материалов на 60+ мобов
-  hitFlash: new THREE.MeshStandardMaterial({ color: 0xffffff, emissive: 0xffffff, emissiveIntensity: 0.55, roughness: 0.4 })
+  hitFlash: new THREE.MeshStandardMaterial({ color: 0xffffff, emissive: 0xffffff, emissiveIntensity: 0.55, roughness: 0.4 }),
+  // WHY: Единый материал кровяных декалей для игроков и Палача исключает утечку материалов при пересоздании пятен
+  bloodDecal: new THREE.MeshStandardMaterial({
+    color: 0x5a0808, transparent: true, opacity: 0.85,
+    depthWrite: false, polygonOffset: true, polygonOffsetFactor: -4
+  })
 };
 
 // WHY: Переиспользуемые временные векторы исключают аллокации (new THREE.Vector3) в горячем цикле animateCharacter
@@ -26,6 +32,9 @@ const _tmpV1 = new THREE.Vector3();
 const _tmpV2 = new THREE.Vector3();
 const _tmpV3 = new THREE.Vector3();
 const _tmpLook = new THREE.Vector3();
+const _decalDummy = new THREE.Object3D();
+const _decalInvMat = new THREE.Matrix4();
+const _decalSize = new THREE.Vector3();
 
 // WHY: Один динамический quad-меш на персонажа даёт читаемый след клинка за O(1) без аллокаций и лишних draw calls
 export function createSwingTrail(color = 0xffe0a0) {
@@ -392,8 +401,9 @@ export function createPlayerMesh(cls) {
   group.add(swingTrail);
 
   group.userData.rig = {
-    root, torso, head, armL, armR, legL, legR, weaponMount, shieldMount,
+    root, torso, chest, head, armL, armR, legL, legR, weaponMount, shieldMount,
     helmet, cape: { bone: capePivot, state: { angle: 0, vel: 0, ax: 0, velX: 0 } },
+    bloodDecals: [], _idleVariant: -1, _wasIdle: false,
     swingTrail,
     swingTrailSamples: [
       { a: new THREE.Vector3(), b: new THREE.Vector3() },
@@ -462,6 +472,72 @@ export function triggerFlinch(mesh, amount = 1.0, opts = {}) {
       m.material = SHARED_MATS.hitFlash;
     }
   }
+}
+
+// WHY: Плавный коллапс тела (0.85 с) перед передачей в ZombieCorpseManager без рывка позы и без setTimeout
+export function triggerDeath(mesh, opts = {}) {
+  const rig = mesh?.userData?.rig;
+  if (!rig) return;
+  rig.death = {
+    t: 0,
+    dur: 0.85,
+    dirX: opts.dirX ?? 0,
+    dirZ: opts.dirZ ?? 1,
+    phase: 0
+  };
+  rig.swingActive = false;
+  if (rig.swingTrail) rig.swingTrail.visible = false;
+  if (rig.hpBar) rig.hpBar.visible = false;
+  if (rig.flashState?.active && rig.flashMeshes) {
+    rig.flashState.active = false;
+    for (let i = 0; i < rig.flashMeshes.length; i++) {
+      const m = rig.flashMeshes[i];
+      const orig = rig.flashState._originals?.get(m);
+      if (orig) m.material = orig;
+    }
+  }
+}
+
+export function clearBloodDecals(mesh) {
+  const rig = mesh?.userData?.rig;
+  if (!rig?.bloodDecals) return;
+  for (let i = 0; i < rig.bloodDecals.length; i++) {
+    const d = rig.bloodDecals[i];
+    d.parent?.remove(d);
+    d.geometry.dispose();
+  }
+  rig.bloodDecals.length = 0;
+}
+
+// WHY: Накопительные кровяные пятна (до 6 шт.) только на игроках и Палаче; проецируем на rig.chest (THREE.Mesh) в его локальной системе
+export function applyBloodDecal(mesh, hitPoint, hitNormal, severity = 1) {
+  const rig = mesh?.userData?.rig;
+  const target = rig?.chest;
+  if (!rig?.bloodDecals || !target || !target.isMesh || !target.geometry) return;
+  if (rig.bloodDecals.length >= 6) {
+    const old = rig.bloodDecals.shift();
+    old.parent?.remove(old);
+    old.geometry.dispose();
+  }
+  target.updateWorldMatrix(true, false);
+  let orientation;
+  if (hitNormal && hitNormal.isEuler) {
+    orientation = hitNormal;
+  } else {
+    const nx = hitNormal?.x ?? 0;
+    const ny = hitNormal?.y ?? 0;
+    const nz = hitNormal?.z ?? 1;
+    _decalDummy.position.copy(hitPoint);
+    _decalDummy.lookAt(hitPoint.x + nx, hitPoint.y + ny, hitPoint.z + nz);
+    orientation = _decalDummy.rotation;
+  }
+  _decalSize.set(0.18, 0.18, 0.35).multiplyScalar(severity);
+  const geo = new DecalGeometry(target, hitPoint, orientation, _decalSize);
+  _decalInvMat.copy(target.matrixWorld).invert();
+  geo.applyMatrix4(_decalInvMat);
+  const decal = new THREE.Mesh(geo, SHARED_MATS.bloodDecal);
+  target.add(decal);
+  rig.bloodDecals.push(decal);
 }
 
 // WHY: rig — единый контейнер костей и runtime-состояния.
@@ -641,8 +717,10 @@ export function createZombieMesh(type) {
   if (swingTrail) group.add(swingTrail);
 
   group.userData.rig = {
-    root, torso, head, armL, armR, legL, legR, hpBar, hpFill,
+    root, torso, chest, head, armL, armR, legL, legR, hpBar, hpFill,
     weaponMount: group.userData._execWeaponMount || null,
+    bloodDecals: type === 'executioner' ? [] : null,
+    death: null, _idleVariant: -1, _wasIdle: false,
     swingTrail,
     swingTrailSamples: swingTrail
       ? [{ a: new THREE.Vector3(), b: new THREE.Vector3() }, { a: new THREE.Vector3(), b: new THREE.Vector3() }]
@@ -696,6 +774,36 @@ export function animateCharacter(mesh, state, dt, cameraPos = null, onStep = nul
         if (orig) m.material = orig;
       }
     }
+  }
+
+  // Под-пакет C.1: 3-фазный коллапс тела (0.15 с замирание -> 0.4 с падение -> 0.3 с финальная поза)
+  if (rig.death) {
+    const d = rig.death;
+    d.t += dt;
+    d.phase = Math.min(1, d.t / d.dur);
+    rig.weights.move *= Math.exp(-dt * 8);
+    rig.weights.run *= Math.exp(-dt * 8);
+
+    const localAng = Math.atan2(d.dirX, d.dirZ) - mesh.rotation.y;
+    const fallPitch = Math.cos(localAng);
+    const fallRoll = Math.sin(localAng);
+
+    const p1 = Math.min(1, d.t / 0.15);
+    const p2 = Math.max(0, Math.min(1, (d.t - 0.15) / 0.4));
+    const ease2 = p2 * p2;
+    const p3 = Math.max(0, Math.min(1, (d.t - 0.55) / 0.3));
+    const ease3 = 1 - (1 - p3) * (1 - p3);
+
+    rig.torso.rotation.x = -0.25 * p1 * (1 - ease2) + fallPitch * 1.25 * ease2;
+    rig.torso.rotation.z = fallRoll * 0.9 * ease2;
+    rig.torso.position.y = rig.baseTorsoY - 0.35 * ease2;
+    rig.root.position.y = (-0.22 * (rig.scale || 1)) - 0.25 * ease2;
+    if (rig.legL?.joint) rig.legL.joint.rotation.x = 0.55 * ease2;
+    if (rig.legR?.joint) rig.legR.joint.rotation.x = 0.55 * ease2;
+    rig.head.rotation.z = (fallRoll >= 0 ? 0.4 : -0.4) * ease3;
+    rig.armL.root.rotation.x = 0.4 + 0.6 * ease3;
+    rig.armR.root.rotation.x = 0.3 + 0.7 * ease3;
+    return;
   }
 
   const px = mesh.position.x;
@@ -891,6 +999,53 @@ export function animateCharacter(mesh, state, dt, cameraPos = null, onStep = nul
     rig.armL.root.rotation.z = THREE.MathUtils.lerp(blkArmLZ, 0.18, drawW);
     rig.armL.joint.rotation.x = isMoving ? curSin * 0.4 : -0.05 * curSin;
     rig.torso.rotation.y = THREE.MathUtils.lerp(swing.torsoYaw, 0.38, drawW);
+  }
+
+  // Под-пакет C.2: Вариации покоя (выбор варианта только при пересечении порога weights.move < 0.1)
+  // TODO(gemini): уточнить поле idleVariant на сервере, если потребуется синхронизация покоя между клиентами
+  const inIdle = rig.weights.move < 0.1 && rig.weights.run < 0.1;
+  if (inIdle && !rig._wasIdle) {
+    if (rig.isZombie) {
+      const r = Math.random();
+      rig._idleVariant = r < 0.4 ? 0 : r < 0.7 ? 1 : 2;
+    } else {
+      rig._idleVariant = Math.random() < 0.5 ? 0 : 1;
+    }
+  }
+  rig._wasIdle = inIdle;
+
+  if (rig.isZombie) {
+    const canZombieIdle = inIdle && !state.stunned && wu === 0 && !rig.swingActive && !state.lodSimple && state.idleAllowed !== false;
+    if (canZombieIdle) {
+      if (rig._idleVariant === 0) {
+        rig.torso.rotation.z = Math.sin(nowSec * 0.7) * 0.05;
+        rig.head.rotation.y += Math.sin(nowSec * 0.5) * 0.3;
+        rig.armR.upper.rotation.x = 0;
+      } else if (rig._idleVariant === 1) {
+        rig.armR.upper.rotation.x = -0.4 + Math.sin(nowSec * 3.0) * 0.1;
+        rig.head.rotation.x += 0.15;
+      } else {
+        rig.head.rotation.x -= 0.1;
+        rig.torso.position.y += Math.sin(nowSec * 6.0) * 0.01;
+        rig.armR.upper.rotation.x = 0;
+      }
+    } else if (rig.armR?.upper) {
+      rig.armR.upper.rotation.x = 0;
+    }
+  } else {
+    const canPlayerIdle = !state.isSelf && inIdle && !isDowned && !state.rolling && !rig.swingActive
+      && !state.blocking && !(state.drawing > 0) && (state.weaponMode === 'melee' || state.weaponMode === undefined);
+    if (canPlayerIdle) {
+      if (rig._idleVariant === 0) {
+        rig.armR.upper.rotation.y = Math.sin(nowSec * 0.4) * 0.2;
+        rig.head.rotation.y = Math.sin(nowSec * 0.4) * 0.3;
+      } else {
+        rig.armL.joint.rotation.x = -0.3 + Math.sin(nowSec * 1.2) * 0.1;
+        rig.armR.upper.rotation.y = 0;
+      }
+    } else if (rig.armR?.upper) {
+      rig.armR.upper.rotation.y = 0;
+    }
   }
 
   // Пакет A.1: Динамический quad-след клинка (обновляется только при активном замахе и в пределах LOD)
@@ -1120,10 +1275,12 @@ export class ZombieCorpseManager {
     this.corpses = [];
   }
 
-  spawnFromMesh(mesh, impulseX = 0, impulseZ = 0) {
+  spawnFromMesh(mesh, impulseX = 0, impulseZ = 0, preservePose = false) {
     const rig = mesh.userData.rig;
     if (rig?.hpBar) rig.hpBar.visible = false;
     if (rig?.swingTrail) rig.swingTrail.visible = false;
+    // WHY: Удаляем декали крови у босса перед передачей в трупы, чтобы освободить BufferGeometry
+    if (rig?.bloodDecals?.length) clearBloodDecals(mesh);
     // WHY: При смертельном ударе труп уходит из zombieMeshes раньше 60 мс — сбрасываем hit-flash немедленно
     if (rig?.flashState?.active && rig.flashMeshes) {
       rig.flashState.active = false;
@@ -1135,11 +1292,12 @@ export class ZombieCorpseManager {
     }
     this.corpses.push({
       mesh,
-      vx: impulseX + (Math.random() - 0.5) * 2.4,
-      vy: 2.2 + Math.random() * 1.4,
-      vz: impulseZ + (Math.random() - 0.5) * 2.4,
-      rotSpeedX: (Math.random() > 0.5 ? 1 : -1) * 4.5,
-      rotSpeedZ: (Math.random() - 0.5) * 3.0,
+      preservePose,
+      vx: preservePose ? impulseX * 0.25 : impulseX + (Math.random() - 0.5) * 2.4,
+      vy: preservePose ? 0 : 2.2 + Math.random() * 1.4,
+      vz: preservePose ? impulseZ * 0.25 : impulseZ + (Math.random() - 0.5) * 2.4,
+      rotSpeedX: preservePose ? 0 : (Math.random() > 0.5 ? 1 : -1) * 4.5,
+      rotSpeedZ: preservePose ? 0 : (Math.random() - 0.5) * 3.0,
       age: 0,
       dissolveAt: 2.0
     });
@@ -1149,20 +1307,27 @@ export class ZombieCorpseManager {
     for (let i = this.corpses.length - 1; i >= 0; i--) {
       const c = this.corpses[i];
       c.age += dt;
-      c.vy -= 18 * dt;
-      c.mesh.position.x += c.vx * dt;
-      c.mesh.position.y += c.vy * dt;
-      c.mesh.position.z += c.vz * dt;
-
-      if (c.mesh.position.y <= 0.35) {
-        c.mesh.position.y = 0.35;
-        c.vx *= 0.82;
-        c.vz *= 0.82;
-        c.vy = 0;
-        c.mesh.rotation.x += (Math.PI / 2 - c.mesh.rotation.x) * Math.min(1, dt * 8);
+      if (c.preservePose) {
+        c.mesh.position.x += c.vx * dt;
+        c.mesh.position.z += c.vz * dt;
+        c.vx *= 0.85;
+        c.vz *= 0.85;
       } else {
-        c.mesh.rotation.x += c.rotSpeedX * dt;
-        c.mesh.rotation.z += c.rotSpeedZ * dt;
+        c.vy -= 18 * dt;
+        c.mesh.position.x += c.vx * dt;
+        c.mesh.position.y += c.vy * dt;
+        c.mesh.position.z += c.vz * dt;
+
+        if (c.mesh.position.y <= 0.35) {
+          c.mesh.position.y = 0.35;
+          c.vx *= 0.82;
+          c.vz *= 0.82;
+          c.vy = 0;
+          c.mesh.rotation.x += (Math.PI / 2 - c.mesh.rotation.x) * Math.min(1, dt * 8);
+        } else {
+          c.mesh.rotation.x += c.rotSpeedX * dt;
+          c.mesh.rotation.z += c.rotSpeedZ * dt;
+        }
       }
 
       if (c.age >= c.dissolveAt) {
@@ -1237,7 +1402,7 @@ export class BloodDecalPool {
     this.mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
 
     for (let i = 0; i < maxCount; i++) {
-      this.records.push({ active: false, x: 0, z: 0, rot: 0, baseScale: 1, age: 0 });
+      this.records.push({ active: false, x: 0, z: 0, rot: 0, baseScale: 1, age: 0, customColor: null });
       this.dummy.position.set(0, -50, 0);
       this.dummy.updateMatrix();
       this.mesh.setMatrixAt(i, this.dummy.matrix);
@@ -1246,7 +1411,7 @@ export class BloodDecalPool {
     scene.add(this.mesh);
   }
 
-  spawn(x, z) {
+  spawn(x, z, color = null) {
     const rec = this.records[this.index];
     rec.active = true;
     rec.x = x + (Math.random() - 0.5) * 0.5;
@@ -1254,6 +1419,7 @@ export class BloodDecalPool {
     rec.rot = Math.random() * Math.PI * 2;
     rec.baseScale = 0.55 + Math.random() * 0.95;
     rec.age = 0;
+    rec.customColor = color;
     this._applyRecord(this.index, rec);
     this.mesh.instanceMatrix.needsUpdate = true;
     if (this.mesh.instanceColor) this.mesh.instanceColor.needsUpdate = true;
@@ -1268,7 +1434,11 @@ export class BloodDecalPool {
     this.dummy.scale.set(rec.baseScale * spread, 1, rec.baseScale * spread);
     this.dummy.updateMatrix();
     this.mesh.setMatrixAt(i, this.dummy.matrix);
-    this.color.setRGB(0.28 - dry * 0.14, 0.015, 0.015);
+    if (rec.customColor !== null && rec.customColor !== undefined) {
+      this.color.setHex(rec.customColor);
+    } else {
+      this.color.setRGB(0.28 - dry * 0.14, 0.015, 0.015);
+    }
     this.mesh.setColorAt(i, this.color);
   }
 

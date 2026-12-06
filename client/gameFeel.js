@@ -69,12 +69,26 @@ export class GameFeelManager {
       const hs = cfg.hitStop;
       let holdMs = 0;
       let scale = hs.lightScale;
+      const isMelee = eventKind === 'melee_light' || eventKind === 'melee_heavy' || eventKind === 'melee_dagger';
       if (eventKind === 'melee_light') holdMs = hs.light;
       else if (eventKind === 'melee_heavy') holdMs = hs.heavy;
       else if (eventKind === 'melee_dagger') holdMs = hs.dagger;
       else if (eventKind === 'ranged_hit') { holdMs = hs.ranged; scale = hs.rangedScale; }
       else if (eventKind === 'door_hit') { holdMs = hs.door; scale = 0.35; }
       else if (eventKind === 'parry') { holdMs = hs.parry; scale = hs.parryScale; }
+      else if (eventKind === 'parry_perfect') { holdMs = 120; scale = 0.15; }
+
+      // WHY: Множители оружия и материала применяются только к ближнему бою, не затрагивая ranged/door/parry
+      if (isMelee && holdMs > 0) {
+        if (opts.weapon && hs.byWeapon?.[opts.weapon]) {
+          holdMs *= hs.byWeapon[opts.weapon].holdMult;
+          scale *= hs.byWeapon[opts.weapon].scaleMult;
+        }
+        if (opts.material && hs.byMaterial?.[opts.material]) {
+          holdMs *= hs.byMaterial[opts.material].holdMult;
+          scale *= hs.byMaterial[opts.material].scaleMult;
+        }
+      }
 
       if (holdMs > 0) {
         const nowMs = performance.now();
