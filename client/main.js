@@ -1390,7 +1390,8 @@ class GameClient {
     }
 
     const zoneMap = ['village', 'forest', 'castle', 'port'];
-    const zoneName = zoneMap[snap.checkpoint] || 'village';
+    // WHY: A4.2: в L4D-карте биом берём по текущей комнате игрока (me.roomBiome), с фолбэком на checkpoint
+    const zoneName = me?.roomBiome || zoneMap[snap.checkpoint] || 'village';
     this.audio.setZone(zoneName);
     this.particles.setAmbientType(zoneName === 'forest' ? 'leaf' : 'ash');
     const mInt = snap.evacActive ? 1.0 : snap.directorState === 'PEAK' ? 0.85 : snap.directorState === 'BUILDUP' ? 0.35 : 0.1;

@@ -34,6 +34,8 @@ export class AudioSystem {
     this.ambienceDuck = 0;
     this._drumTimer = null;
     this._ambTimers = new Set();
+    this.ambienceZones = null;
+    this.currentAmbienceZone = 'village';
     this._tremorCooldown = 0;
     this._lastSoundAt = new Map();
   }
@@ -50,6 +52,16 @@ export class AudioSystem {
     clearInterval(this._drumTimer);
     for (const t of this._ambTimers) clearTimeout(t);
     this._ambTimers.clear();
+    if (this.ambienceZones) {
+      for (const group of Object.values(this.ambienceZones)) {
+        for (const t of group.rareTimers) clearTimeout(t);
+        group.rareTimers.length = 0;
+        for (const layer of group.layers) {
+          try { layer.src.stop(); } catch {}
+          try { layer.lfo.stop(); } catch {}
+        }
+      }
+    }
     this.ctx?.close();
   }
 
@@ -140,7 +152,7 @@ export class AudioSystem {
     this.musicBus.gain.value = 0.02;
     this.musicBus.connect(this.masterGain);
 
-    this._startAmbience();
+    this._buildAmbienceZones();
     this._startMusic();
   }
 
@@ -183,27 +195,51 @@ export class AudioSystem {
 
   setZone(zoneName) {
     const mapIdx = { 0: 'village', 1: 'forest', 2: 'castle', 3: 'port' };
-    const name = typeof zoneName === 'number' ? (mapIdx[zoneName] || 'village') : zoneName;
-    if (!this.ctx || !this.irCache[name] || this.currentZone === name) return;
-    this.currentZone = name;
+    const raw = typeof zoneName === 'number' ? (mapIdx[zoneName] || 'village') : (zoneName || 'village');
+    if (!this.ctx) return;
 
-    const now = this.ctx.currentTime;
-    const ramp = (param, target) => {
-      param.cancelScheduledValues(now);
-      param.setValueAtTime(param.value, now);
-      param.linearRampToValueAtTime(target, now + 0.3);
-    };
-    if (this.activeRevSlot === 'A') {
-      this.reverbB.buffer = this.irCache[name];
-      ramp(this.revGainA.gain, 0.0);
-      ramp(this.revGainB.gain, 1.0);
-      this.activeRevSlot = 'B';
-    } else {
-      this.reverbA.buffer = this.irCache[name];
-      ramp(this.revGainB.gain, 0.0);
-      ramp(this.revGainA.gain, 1.0);
-      this.activeRevSlot = 'A';
+    // 1. Reverb (сохраняем существующую 2-слотовую кроссфейд-логику, маппим новые биомы на ближайший IR)
+    const revMap = { castle_port: 'castle', bridge: 'forest' };
+    const revName = this.irCache[raw] ? raw : (revMap[raw] || 'village');
+    if (this.irCache[revName] && this.currentZone !== revName) {
+      this.currentZone = revName;
+      const now = this.ctx.currentTime;
+      const ramp = (param, target) => {
+        param.cancelScheduledValues(now);
+        param.setValueAtTime(param.value, now);
+        param.linearRampToValueAtTime(target, now + 0.3);
+      };
+      if (this.activeRevSlot === 'A') {
+        this.reverbB.buffer = this.irCache[revName];
+        ramp(this.revGainA.gain, 0.0);
+        ramp(this.revGainB.gain, 1.0);
+        this.activeRevSlot = 'B';
+      } else {
+        this.reverbA.buffer = this.irCache[revName];
+        ramp(this.revGainB.gain, 0.0);
+        ramp(this.revGainA.gain, 1.0);
+        this.activeRevSlot = 'A';
+      }
     }
+
+    // 2. Ambient (A2.1: кроссфейд 2.5 с между 4 палитрами с поддержкой алиасов)
+    this.setAmbienceZone(raw);
+  }
+
+  setAmbienceZone(zoneName) {
+    const name = CONFIG.AUDIO.AMBIENCE_ZONE_ALIASES?.[zoneName] || zoneName;
+    if (!this.ctx || !this.ambienceZones?.[name]) return;
+    if (this.currentAmbienceZone === name) return;
+    const now = this.ctx.currentTime;
+    // WHY: Линейный ramp 2.5 с даёт плавный переход между биомами без «залипания» setTargetAtTime
+    for (const [zName, zGroup] of Object.entries(this.ambienceZones)) {
+      const targetGain = zName === name ? 1.0 : 0.0;
+      zGroup.gainNode.gain.cancelScheduledValues(now);
+      zGroup.gainNode.gain.setValueAtTime(zGroup.gainNode.gain.value, now);
+      zGroup.gainNode.gain.linearRampToValueAtTime(targetGain, now + 2.5);
+      zGroup.target = targetGain;
+    }
+    this.currentAmbienceZone = name;
   }
 
   setAmbienceDuck(amount) {
@@ -235,106 +271,268 @@ export class AudioSystem {
     this.musicBus.gain.setTargetAtTime(target, this.ctx.currentTime, seconds * 0.35);
   }
 
-  _startAmbience() {
-    const aCfg = CONFIG.AUDIO.AMBIENCE;
-    // 1. Дышащий ветер (noise -> bandpass 200-600 Гц -> LFO 0.08 Гц)
-    const wind = this.ctx.createBufferSource();
-    wind.buffer = this.noiseBuffer;
-    wind.loop = true;
-    const bp = this.ctx.createBiquadFilter();
-    bp.type = 'bandpass';
-    bp.frequency.value = 380;
-    bp.Q.value = 0.7;
-    const wGain = this.ctx.createGain();
-    wGain.gain.value = aCfg.windGain;
-    const lfo = this.ctx.createOscillator();
-    lfo.frequency.value = 0.08;
-    const lfoG = this.ctx.createGain();
-    lfoG.gain.value = 0.015;
-    lfo.connect(lfoG);
-    lfoG.connect(wGain.gain);
-    wind.connect(bp); bp.connect(wGain); wGain.connect(this.ambienceBus);
-    wind.start(); lfo.start();
+  _buildAmbienceZones() {
+    // WHY: 4 ambient-группы живут постоянно (gain=0 у неактивных), чтобы избежать частых create/disconnect в WebAudio
+    this.ambienceZones = {};
+    for (const [zone, cfg] of Object.entries(CONFIG.AUDIO.AMBIENCE_ZONES)) {
+      const zoneGain = this.ctx.createGain();
+      zoneGain.gain.value = 0;
+      zoneGain.connect(this.ambienceBus);
+      const group = { gainNode: zoneGain, target: 0, layers: [], rareTimers: [], cfg };
+      this.ambienceZones[zone] = group;
+      this._buildAmbienceLayers(zone, group);
+      this._scheduleRareEvents(zone, group);
+    }
+    this.ambienceZones.village.gainNode.gain.value = 1;
+    this.ambienceZones.village.target = 1;
+    this.currentAmbienceZone = 'village';
+  }
 
-    // 2. Далёкие волки (раз в 25-60 с, через wet-шину)
-    const scheduleWolf = () => {
-      const ms = (aCfg.wolvesInterval[0] + Math.random() * (aCfg.wolvesInterval[1] - aCfg.wolvesInterval[0])) * 1000;
-      const t = setTimeout(() => {
-        this._ambTimers.delete(t);
-        if (this.ctx?.state === 'running') {
-          const now = this.ctx.currentTime;
-          const osc = this.ctx.createOscillator();
-          const vib = this.ctx.createOscillator();
-          const vibG = this.ctx.createGain();
-          const g = this.ctx.createGain();
-          osc.type = 'sine';
-          const f = 300 + Math.random() * 100;
-          osc.frequency.setValueAtTime(f, now);
-          osc.frequency.linearRampToValueAtTime(f * 0.84, now + 2.2);
-          vib.frequency.value = 4.0;
-          vibG.gain.value = 15;
-          vib.connect(vibG); vibG.connect(osc.frequency);
-          g.gain.setValueAtTime(0.001, now);
-          g.gain.linearRampToValueAtTime(0.022, now + 0.4);
-          g.gain.exponentialRampToValueAtTime(0.0005, now + 2.2);
-          osc.connect(g); g.connect(this.sfxWetBus);
-          osc.onended = () => { osc.disconnect(); vib.disconnect(); g.disconnect(); };
-          osc.start(now); vib.start(now);
-          osc.stop(now + 2.25); vib.stop(now + 2.25);
-        }
-        scheduleWolf();
-      }, ms);
-      this._ambTimers.add(t);
+  _buildAmbienceLayers(zone, group) {
+    const cfg = group.cfg;
+    const buildLayer = (layerCfg) => {
+      if (!layerCfg) return;
+      const src = this.ctx.createBufferSource();
+      src.buffer = this.noiseBuffer;
+      src.loop = true;
+      const filter = this.ctx.createBiquadFilter();
+      filter.type = layerCfg.type || 'bandpass';
+      filter.frequency.value = layerCfg.freq;
+      filter.Q.value = layerCfg.q;
+      const g = this.ctx.createGain();
+      g.gain.value = layerCfg.gain;
+      const lfo = this.ctx.createOscillator();
+      lfo.frequency.value = layerCfg.lfoHz;
+      const lfoG = this.ctx.createGain();
+      lfoG.gain.value = layerCfg.gain * 0.35;
+      lfo.connect(lfoG);
+      lfoG.connect(g.gain);
+      src.connect(filter);
+      filter.connect(g);
+      g.connect(group.gainNode);
+      src.start();
+      lfo.start();
+      group.layers.push({ src, filter, lfo, lfoG, g });
     };
-    scheduleWolf();
+    buildLayer(cfg.wind);
+    buildLayer(cfg.sea);
+  }
 
-    // 3. Скрипы дерева (раз в 15-40 с)
-    const scheduleCreak = () => {
-      const ms = (aCfg.creakInterval[0] + Math.random() * (aCfg.creakInterval[1] - aCfg.creakInterval[0])) * 1000;
-      const t = setTimeout(() => {
-        this._ambTimers.delete(t);
-        if (this.ctx?.state === 'running') {
-          const now = this.ctx.currentTime;
-          const src = this.ctx.createBufferSource();
-          src.buffer = this.noiseBuffer;
-          const f = this.ctx.createBiquadFilter();
-          f.type = 'bandpass'; f.frequency.value = 800; f.Q.value = 4;
-          const g = this.ctx.createGain();
-          g.gain.setValueAtTime(0.03, now);
-          g.gain.exponentialRampToValueAtTime(0.0005, now + 0.12);
-          src.connect(f); f.connect(g); g.connect(this.ambienceBus);
-          src.onended = () => { src.disconnect(); f.disconnect(); g.disconnect(); };
-          src.start(now); src.stop(now + 0.14);
-        }
-        scheduleCreak();
-      }, ms);
-      this._ambTimers.add(t);
-    };
-    scheduleCreak();
+  _scheduleRareEvents(zone, group) {
+    for (const evt of group.cfg.rare) {
+      const schedule = () => {
+        const ms = (evt.minS + Math.random() * (evt.maxS - evt.minS)) * 1000;
+        const t = setTimeout(() => {
+          // WHY: Играем редкие события только в активной зоне и не внутри приглушённой safe room (A5)
+          if (this.currentAmbienceZone === zone && this.ctx?.state === 'running' && this.ambienceDuck <= 0.5) {
+            this._spawnRareEvent(zone, evt.kind);
+          }
+          schedule();
+        }, ms);
+        group.rareTimers.push(t);
+      };
+      schedule();
+    }
+  }
 
-    // 4. Капли в замке (только в зоне castle, раз в 8-20 с)
-    const scheduleDrip = () => {
-      const ms = (8 + Math.random() * 12) * 1000;
-      const t = setTimeout(() => {
-        this._ambTimers.delete(t);
-        if (this.ctx?.state === 'running' && this.currentZone === 'castle') {
-          const now = this.ctx.currentTime;
-          const osc = this.ctx.createOscillator();
-          const g = this.ctx.createGain();
-          osc.type = 'sine';
-          osc.frequency.setValueAtTime(800, now);
-          osc.frequency.exponentialRampToValueAtTime(200, now + 0.08);
-          g.gain.setValueAtTime(0.018, now);
-          g.gain.exponentialRampToValueAtTime(0.0005, now + 0.09);
-          osc.connect(g); g.connect(this.sfxWetBus);
-          osc.onended = () => { osc.disconnect(); g.disconnect(); };
-          osc.start(now); osc.stop(now + 0.1);
-        }
-        scheduleDrip();
-      }, ms);
-      this._ambTimers.add(t);
-    };
-    scheduleDrip();
+  _spawnRareEvent(zone, kind) {
+    const group = this.ambienceZones?.[zone];
+    if (!group) return;
+    const now = this.ctx.currentTime;
+    const out = group.gainNode;
+    switch (kind) {
+      case 'dog':          this._spawnDog(out, now); break;
+      case 'owl':          this._spawnOwl(out, now); break;
+      case 'wolves':       this._spawnWolves(out, now); break;
+      case 'creak':        this._spawnCreak(out, now); break;
+      case 'branch_crack': this._spawnBranchCrack(out, now); break;
+      case 'water_splash': this._spawnWaterSplash(out, now); break;
+      case 'chain_creak':  this._spawnChainCreak(out, now); break;
+      case 'echo_distant': this._spawnEchoDistant(out, now); break;
+      case 'drip':         this._spawnDrip(out, now); break;
+      case 'bell':         this._spawnBell(out, now); break;
+      case 'seagull':      this._spawnSeagull(out, now); break;
+    }
+  }
+
+  _spawnDog(out, now) {
+    const count = 2 + (Math.random() > 0.5 ? 1 : 0);
+    for (let i = 0; i < count; i++) {
+      const t0 = now + i * 0.25;
+      const osc = this.ctx.createOscillator();
+      const lp = this.ctx.createBiquadFilter();
+      const g = this.ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(380, t0);
+      osc.frequency.exponentialRampToValueAtTime(320, t0 + 0.1);
+      lp.type = 'lowpass'; lp.frequency.value = 800;
+      g.gain.setValueAtTime(0.001, t0);
+      g.gain.linearRampToValueAtTime(0.025, t0 + 0.02);
+      g.gain.exponentialRampToValueAtTime(0.0005, t0 + 0.11);
+      osc.connect(lp); lp.connect(g); g.connect(out);
+      osc.onended = () => { osc.disconnect(); lp.disconnect(); g.disconnect(); };
+      osc.start(t0); osc.stop(t0 + 0.12);
+    }
+  }
+
+  _spawnOwl(out, now) {
+    for (let i = 0; i < 2; i++) {
+      const t0 = now + i * 0.34;
+      const osc = this.ctx.createOscillator();
+      const g = this.ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(420, t0);
+      osc.frequency.linearRampToValueAtTime(380, t0 + 0.22);
+      g.gain.setValueAtTime(0.001, t0);
+      g.gain.linearRampToValueAtTime(0.022, t0 + 0.05);
+      g.gain.exponentialRampToValueAtTime(0.0005, t0 + 0.23);
+      osc.connect(g); g.connect(out);
+      osc.onended = () => { osc.disconnect(); g.disconnect(); };
+      osc.start(t0); osc.stop(t0 + 0.25);
+    }
+  }
+
+  _spawnWolves(out, now) {
+    const osc = this.ctx.createOscillator();
+    const vib = this.ctx.createOscillator();
+    const vibG = this.ctx.createGain();
+    const g = this.ctx.createGain();
+    osc.type = 'sine';
+    const f = 300 + Math.random() * 60;
+    osc.frequency.setValueAtTime(f, now);
+    osc.frequency.linearRampToValueAtTime(f * 0.83, now + 2.2);
+    vib.frequency.value = 4.0;
+    vibG.gain.value = 14;
+    vib.connect(vibG); vibG.connect(osc.frequency);
+    g.gain.setValueAtTime(0.001, now);
+    g.gain.linearRampToValueAtTime(0.022, now + 0.4);
+    g.gain.exponentialRampToValueAtTime(0.0005, now + 2.2);
+    osc.connect(g); g.connect(out);
+    osc.onended = () => { osc.disconnect(); vib.disconnect(); vibG.disconnect(); g.disconnect(); };
+    osc.start(now); vib.start(now);
+    osc.stop(now + 2.25); vib.stop(now + 2.25);
+  }
+
+  _spawnCreak(out, now) {
+    const src = this.ctx.createBufferSource();
+    src.buffer = this.noiseBuffer;
+    const f = this.ctx.createBiquadFilter();
+    f.type = 'bandpass'; f.frequency.value = 800; f.Q.value = 4;
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(0.03, now);
+    g.gain.exponentialRampToValueAtTime(0.0005, now + 0.12);
+    src.connect(f); f.connect(g); g.connect(out);
+    src.onended = () => { src.disconnect(); f.disconnect(); g.disconnect(); };
+    src.start(now); src.stop(now + 0.14);
+  }
+
+  _spawnBranchCrack(out, now) {
+    const src = this.ctx.createBufferSource();
+    src.buffer = this.noiseBuffer;
+    const f = this.ctx.createBiquadFilter();
+    f.type = 'bandpass'; f.frequency.value = 600; f.Q.value = 2.5;
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(0.03, now);
+    g.gain.exponentialRampToValueAtTime(0.0005, now + 0.06);
+    src.connect(f); f.connect(g); g.connect(out);
+    src.onended = () => { src.disconnect(); f.disconnect(); g.disconnect(); };
+    src.start(now); src.stop(now + 0.08);
+  }
+
+  _spawnWaterSplash(out, now) {
+    const src = this.ctx.createBufferSource();
+    src.buffer = this.noiseBuffer;
+    const f = this.ctx.createBiquadFilter();
+    f.type = 'bandpass'; f.frequency.value = 1500; f.Q.value = 1.6;
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(0.028, now);
+    g.gain.exponentialRampToValueAtTime(0.0005, now + 0.15);
+    src.connect(f); f.connect(g); g.connect(out);
+    src.onended = () => { src.disconnect(); f.disconnect(); g.disconnect(); };
+    src.start(now); src.stop(now + 0.17);
+  }
+
+  _spawnChainCreak(out, now) {
+    const o1 = this.ctx.createOscillator();
+    const o2 = this.ctx.createOscillator();
+    const g = this.ctx.createGain();
+    o1.type = 'triangle';
+    o1.frequency.setValueAtTime(800, now);
+    o1.frequency.exponentialRampToValueAtTime(400, now + 0.25);
+    o2.type = 'sine';
+    o2.frequency.setValueAtTime(1200, now);
+    o2.frequency.exponentialRampToValueAtTime(600, now + 0.2);
+    g.gain.setValueAtTime(0.02, now);
+    g.gain.exponentialRampToValueAtTime(0.0005, now + 0.26);
+    o1.connect(g); o2.connect(g); g.connect(out);
+    o1.onended = () => { o1.disconnect(); o2.disconnect(); g.disconnect(); };
+    o1.start(now); o2.start(now); o1.stop(now + 0.27); o2.stop(now + 0.22);
+  }
+
+  _spawnEchoDistant(out, now) {
+    const osc = this.ctx.createOscillator();
+    const g = this.ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(80, now);
+    osc.frequency.exponentialRampToValueAtTime(40, now + 0.1);
+    g.gain.setValueAtTime(0.032, now);
+    g.gain.exponentialRampToValueAtTime(0.0005, now + 0.12);
+    osc.connect(g); g.connect(out);
+    if (this.sfxWetBus) g.connect(this.sfxWetBus);
+    osc.onended = () => { osc.disconnect(); g.disconnect(); };
+    osc.start(now); osc.stop(now + 0.14);
+  }
+
+  _spawnDrip(out, now) {
+    const osc = this.ctx.createOscillator();
+    const g = this.ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(800, now);
+    osc.frequency.exponentialRampToValueAtTime(200, now + 0.08);
+    g.gain.setValueAtTime(0.018, now);
+    g.gain.exponentialRampToValueAtTime(0.0005, now + 0.09);
+    osc.connect(g); g.connect(out);
+    osc.onended = () => { osc.disconnect(); g.disconnect(); };
+    osc.start(now); osc.stop(now + 0.1);
+  }
+
+  _spawnBell(out, now) {
+    const vib = this.ctx.createOscillator();
+    const vibG = this.ctx.createGain();
+    vib.frequency.value = 2.0;
+    vibG.gain.value = 3.0;
+    vib.connect(vibG);
+    for (const freq of [220, 330]) {
+      const osc = this.ctx.createOscillator();
+      const g = this.ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq, now);
+      vibG.connect(osc.frequency);
+      g.gain.setValueAtTime(0.05, now);
+      g.gain.exponentialRampToValueAtTime(0.0005, now + 2.0);
+      osc.connect(g); g.connect(out);
+      osc.onended = () => { osc.disconnect(); g.disconnect(); };
+      osc.start(now); osc.stop(now + 2.05);
+    }
+    vib.onended = () => { vib.disconnect(); vibG.disconnect(); };
+    vib.start(now); vib.stop(now + 2.05);
+  }
+
+  _spawnSeagull(out, now) {
+    for (let i = 0; i < 3; i++) {
+      const t0 = now + i * 0.18;
+      const osc = this.ctx.createOscillator();
+      const g = this.ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(900, t0);
+      osc.frequency.linearRampToValueAtTime(1100, t0 + 0.08);
+      g.gain.setValueAtTime(0.001, t0);
+      g.gain.linearRampToValueAtTime(0.018, t0 + 0.02);
+      g.gain.exponentialRampToValueAtTime(0.0005, t0 + 0.09);
+      osc.connect(g); g.connect(out);
+      osc.onended = () => { osc.disconnect(); g.disconnect(); };
+      osc.start(t0); osc.stop(t0 + 0.1);
+    }
   }
 
   _startMusic() {

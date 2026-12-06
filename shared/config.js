@@ -269,7 +269,45 @@ export const CONFIG = {
       castle:  { dur: 2.6, decay: 3.2, tone: 1.2 },
       port:    { dur: 2.2, decay: 2.6, tone: 1.1 }
     },
-    AMBIENCE: { windGain: 0.03, wolvesInterval: [25, 60], creakInterval: [15, 40] },
+    AMBIENCE_ZONES: {
+      village: {
+        wind: { gain: 0.018, freq: 380, q: 0.7, lfoHz: 0.08 },
+        rare: [
+          { kind: 'dog',   minS: 40, maxS: 90 },
+          { kind: 'owl',   minS: 30, maxS: 60 },
+          { kind: 'creak', minS: 15, maxS: 40 }
+        ]
+      },
+      forest: {
+        wind: { gain: 0.022, freq: 900, q: 0.6, lfoHz: 0.12, type: 'highpass' },
+        rare: [
+          { kind: 'wolves',       minS: 25, maxS: 60 },
+          { kind: 'branch_crack', minS: 20, maxS: 50 },
+          { kind: 'owl',          minS: 35, maxS: 70 }
+        ]
+      },
+      bridge: {
+        wind: { gain: 0.016, freq: 600, q: 0.5, lfoHz: 0.10, type: 'lowpass' },
+        rare: [
+          { kind: 'water_splash', minS: 10, maxS: 25 },
+          { kind: 'chain_creak',  minS: 20, maxS: 40 },
+          { kind: 'echo_distant', minS: 40, maxS: 80 }
+        ]
+      },
+      castle_port: {
+        wind: { gain: 0.014, freq: 320, q: 0.8, lfoHz: 0.06 },
+        sea:  { gain: 0.012, freq: 400, q: 0.4, lfoHz: 0.05, type: 'lowpass' },
+        rare: [
+          { kind: 'drip',    minS: 8,  maxS: 20 },
+          { kind: 'bell',    minS: 60, maxS: 120 },
+          { kind: 'seagull', minS: 30, maxS: 60 }
+        ]
+      }
+    },
+    AMBIENCE_ZONE_ALIASES: {
+      port: 'castle_port',
+      castle: 'castle_port'
+    },
     MUSIC: { droneBase: 55, droneFifth: 82.5, drumInterval: 0.8 },
     FOOTSTEP_SURFACES: {
       dirt:  { freq: 400, len: 80 },

@@ -1735,7 +1735,7 @@ export class GameRoom {
         hp: Math.ceil(p.hp), maxHp: p.maxHp, stam: Math.round(p.stamina),
         state: p.state, reviveProg: +p.reviveProg.toFixed(2),
         melee: p.melee, ranged: p.ranged, ammo: p.ammo, cons: p.cons,
-        ackSeq: p.ackSeq, blocking: p.blocking, rolling: p.rolling, grabbedBy: p.grabbedBy, gold: p.gold, heldPropId: p.heldPropId || null, roomId: p.roomId || null,
+        ackSeq: p.ackSeq, blocking: p.blocking, rolling: p.rolling, grabbedBy: p.grabbedBy, gold: p.gold, heldPropId: p.heldPropId || null, roomId: p.roomId || null, roomBiome: (this.map.rooms?.find((rm) => rm.id === p.roomId)?.biome || 'village'),
         vx: Math.round((p.vel?.x || 0) * 100) / 100,
         vy: Math.round((p.vel?.y || 0) * 100) / 100,
         vz: Math.round((p.vel?.z || 0) * 100) / 100,
