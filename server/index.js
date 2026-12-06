@@ -123,12 +123,22 @@ io.on('connection', (socket) => {
 
   socket.on(MSG.INPUT, (data) => {
     const room = rooms.get(socketRoom.get(socket.id));
-    if (room) room.handleInput(socket.id, data);
+    if (!room) return;
+    try {
+      room.handleInput(socket.id, data);
+    } catch (err) {
+      console.error('[INPUT] ошибка обработки:', err);
+    }
   });
 
   socket.on(MSG.ACTION, (action) => {
     const room = rooms.get(socketRoom.get(socket.id));
-    if (room) room.handleAction(socket.id, action);
+    if (!room) return;
+    try {
+      room.handleAction(socket.id, action);
+    } catch (err) {
+      console.error('[ACTION] ошибка обработки:', err);
+    }
   });
 
   socket.on(MSG.CHAT, ({ text }) => {
@@ -159,3 +169,7 @@ await initRapier();
 httpServer.listen(PORT, () => {
   console.log(`[Medieval 4 Dead] Сервер запущен на http://localhost:${PORT}`);
 });
+
+// WHY: Предотвращаем падение всего процесса Render (502) при единичной неожиданной ошибке
+process.on('uncaughtException', (err) => console.error('[uncaughtException]', err));
+process.on('unhandledRejection', (err) => console.error('[unhandledRejection]', err));

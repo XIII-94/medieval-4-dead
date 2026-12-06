@@ -321,7 +321,8 @@ export class GameRoom {
       }
     }
     for (const pr of this.physics.props.values()) {
-      if (!pr.alive) continue;
+      // WHY: Лут-пропы (medkit, gold) не имеют Rapier RigidBody (pr.body === null)
+      if (!pr.alive || !pr.body) continue;
       const pos = pr.body.translation();
       if (dist2D(p.x, p.z, pos.x, pos.z) <= range + 1.0) {
         const res = this.physics.damageProp(pr.id, w.damage, { x: fwdX * 14, y: 3, z: fwdZ * 14 });
@@ -858,7 +859,7 @@ export class GameRoom {
     if (!player.heldPropId) return;
     const pr = this.physics.props.get(player.heldPropId);
     player.heldPropId = null;
-    if (!pr || !pr.alive) return;
+    if (!pr || !pr.alive || !pr.body) return;
 
     const angvel = throwVelocity
       ? { x: (Math.random() - 0.5) * 4, y: (Math.random() - 0.5) * 4, z: (Math.random() - 0.5) * 4 }
@@ -1386,7 +1387,7 @@ export class GameRoom {
     // WHY: T.2: держим prop в 1.2 м перед взглядом игрока (-sin/-cos), не протыкая стены
     if (p.heldPropId) {
       const pr = this.physics.props.get(p.heldPropId);
-      if (!pr || !pr.alive) {
+      if (!pr || !pr.alive || !pr.body) {
         p.heldPropId = null;
       } else {
         const tx = p.x - Math.sin(p.yaw) * 1.2;
