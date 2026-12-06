@@ -81,7 +81,7 @@ export class PhysicsWorld {
       RAPIER.RigidBodyDesc.dynamic().setTranslation(x, y, z).lockRotations().setLinearDamping(4.0)
     );
     const col = this.world.createCollider(
-      RAPIER.ColliderDesc.capsule(halfHeight, radius).setFriction(0.1).setRestitution(0.0), rb
+      RAPIER.ColliderDesc.capsule(halfHeight, radius).setFriction(0.15).setRestitution(0.05).setDensity(type === 'player' ? 2.0 : 1.2), rb
     );
     this.bodies.set(id, rb);
     this.colliders.set(id, col);
@@ -174,9 +174,11 @@ export class PhysicsWorld {
     this.world.step();
   }
 
-  raycastStatic(origin, dir, maxDist) {
+  raycastStatic(origin, dir, maxDist, excludeBody = null) {
     const ray = new RAPIER.Ray(origin, dir);
-    const hit = this.world.castRay(ray, maxDist, true);
+    const hit = excludeBody
+      ? this.world.castRay(ray, maxDist, true, undefined, undefined, undefined, excludeBody)
+      : this.world.castRay(ray, maxDist, true);
     if (!hit) return null;
     const meta = this.colliderToEntity.get(hit.collider.handle) || { type: 'world', id: null };
     return {

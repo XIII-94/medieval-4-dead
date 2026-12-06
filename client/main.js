@@ -802,7 +802,7 @@ class GameClient {
 
       if (this._initModeClass !== me.cls) {
         this._initModeClass = me.cls;
-        if (me.cls === 'archer') this.input.setWeaponMode('ranged');
+        if (me.cls === 'archer' || me.cls === 'crossbowman') this.input.setWeaponMode('ranged');
       }
       document.getElementById('hp-fill').style.width = `${Math.max(0, (me.hp / me.maxHp) * 100)}%`;
       document.getElementById('hp-text').textContent = me.state === 'downed' ? `РАНЕН (${me.hp})` : `${me.hp}/${me.maxHp}`;
@@ -878,6 +878,11 @@ class GameClient {
     } else if (ev.kind === 'shot') {
       this.audio.play3D(ev.weapon === 'crossbow' ? 'crossbow' : 'bow', ev.x, ev.y, ev.z);
       this.particles.smoke(ev.x, ev.y, ev.z, { count: 1, rise: 0.4 });
+      if (ev.weapon === 'crossbow' && ev.dx !== undefined) {
+        for (let step = 1; step <= 8; step++) {
+          this.particles.spark(ev.x + ev.dx * step * 2.2, ev.y + ev.dy * step * 2.2, ev.z + ev.dz * step * 2.2, { count: 1, color: 0xffe8a3, speed: 0.3, gravity: 0, life: 0.16 });
+        }
+      }
     } else if (ev.kind === 'break') {
       this.audio.play3D('break', ev.x, ev.y, ev.z);
       this.particles.dust(ev.x, ev.y, ev.z, { count: 18, color: 0x7a5432 });
@@ -1055,7 +1060,10 @@ class GameClient {
       }
       const zPrev = prev.zombies.find((z) => z.id === zNext.id) || zNext;
       mesh.position.set(lerp(zPrev.x, zNext.x), lerp(zPrev.y, zNext.y), lerp(zPrev.z, zNext.z));
-      mesh.rotation.y = zNext.yaw;
+      let dyaw = zNext.yaw - mesh.rotation.y;
+      while (dyaw > Math.PI) dyaw -= Math.PI * 2;
+      while (dyaw < -Math.PI) dyaw += Math.PI * 2;
+      mesh.rotation.y += dyaw * Math.min(1, dt * 12);
       animateCharacter(mesh, { hp: zNext.hp, maxHp: zNext.maxHp, stunned: zNext.stunned }, dt, this.camera.position);
       if (zNext.burning && Math.random() < 0.25) {
         this.particles.emit(mesh.position.x, mesh.position.y + 0.6, mesh.position.z, 1, 0xff6600, 1.5, -2, 0.4);

@@ -615,9 +615,14 @@ export function createProjectileMesh(kind, mats) {
     g.add(shaft, tip, fletch);
     return g;
   }
+  if (kind === 'throwing_axe') {
+    const ax = createWeaponModel('axe');
+    ax.scale.setScalar(0.55);
+    return ax;
+  }
   return new THREE.Mesh(
-    new THREE.SphereGeometry(0.14, 6, 6),
-    kind === 'torch' ? mats.fire : SHARED_MATS.darkSteel
+    new THREE.SphereGeometry(kind === 'oil_pot' ? 0.2 : 0.14, 7, 7),
+    kind === 'torch' ? mats.fire : kind === 'oil_pot' ? SHARED_MATS.wood : SHARED_MATS.darkSteel
   );
 }
 

@@ -250,6 +250,7 @@ export class GameRoom {
       const baseDmg = calcMeleeDamage(p.melee, p.cls, armorEff, riposte);
       const dmg = Math.round(baseDmg * (p.dmgBonus || 1) * (isHeavy ? 1.65 : 1.0));
       const kb = w.knockback * (isHeavy ? 1.8 : 1.0);
+      if (z.type !== 'executioner') { z.stunned = Math.max(z.stunned, isHeavy ? 0.65 : 0.32); z.windup = 0; }
       this._damageZombie(z, dmg, p.id, { x: (dx / (d || 1)) * kb, z: (dz / (d || 1)) * kb }, riposte);
     }
 
@@ -301,8 +302,11 @@ export class GameRoom {
       const rewindMs = clamp(this.serverTime * 1000 - (clientTime || this.serverTime * 1000), 0, CONFIG.NET.LAG_COMP_MAX_MS);
       const targetTime = this.serverTime - rewindMs / 1000;
       const snapshot = this._getHistoryAt(targetTime);
-      const wallHit = this.physics.raycastStatic(origin, dir, 65);
-      const maxDist = wallHit ? wallHit.toi : 65;
+      const shooterRb = this.physics.bodies.get(p.id);
+      const rayStart = { x: origin.x + dir.x * 0.6, y: origin.y + dir.y * 0.6, z: origin.z + dir.z * 0.6 };
+      const wallHit = this.physics.raycastStatic(rayStart, dir, 65, shooterRb);
+      const hitIsSolid = wallHit && (wallHit.meta.type === 'wall' || wallHit.meta.type === 'door' || wallHit.meta.type === 'prop');
+      const maxDist = hitIsSolid ? wallHit.toi : 65;
 
       let bestZ = null;
       let bestDist = maxDist;
@@ -310,11 +314,11 @@ export class GameRoom {
 
       for (const z of this.zombies.values()) {
         const hist = snapshot?.get(z.id) || { x: z.x, y: z.y, z: z.z };
-        const hit = this._raySphere(origin, dir, { x: hist.x, y: hist.y + 0.35, z: hist.z }, z.radius + 0.38);
+        const hit = this._raySphere(rayStart, dir, { x: hist.x, y: hist.y + 0.35, z: hist.z }, z.radius + 0.45);
         if (hit && hit < bestDist) {
           bestDist = hit;
           bestZ = z;
-          headshot = (origin.y + dir.y * hit) > hist.y + 0.45;
+          headshot = (rayStart.y + dir.y * hit) > hist.y + 0.45;
         }
       }
 
@@ -471,7 +475,7 @@ export class GameRoom {
     this.physics.createCharacterBody(id, 'zombie', x, y, z, cfg.radius, cfg.height * 0.36);
     this.zombies.set(id, {
       id, type, x, y, z, yaw: 0, hp: Math.round(cfg.hp * (CONFIG.DIFFICULTIES[this.difficulty]?.hpMult || 1)), maxHp: Math.round(cfg.hp * (CONFIG.DIFFICULTIES[this.difficulty]?.hpMult || 1)), radius: cfg.radius,
-      state: 'chase', attackCd: 0, specialCd: 2.0,
+      state: 'chase', attackCd: 0, specialCd: 2.0, windup: 0, steerDir: (Math.random() > 0.5 ? 1 : -1),
       burning: 0, stunned: 0, grabbingPlayerId: null, targetId: null
     });
   }
@@ -512,7 +516,8 @@ export class GameRoom {
   _damagePlayer(p, dmg, knockback = null) {
     if (p.state === 'dead' || p.rolling) return;
     const diffDmg = CONFIG.DIFFICULTIES[this.difficulty]?.dmgMult || 1.0;
-    let finalDmg = Math.round(dmg * diffDmg);
+    const clsArmor = CONFIG.CLASSES[p.cls]?.damageReduction || 0;
+    let finalDmg = Math.max(1, Math.round(dmg * diffDmg * (1 - clsArmor)));
     if (p.blocking && p.hasShield && p.stamina > 8) {
       // Идеальное парирование (окно 220 мс с момента поднятия щита)
       if (this.serverTime - p.blockStartTime <= 0.22) {
@@ -823,7 +828,7 @@ export class GameRoom {
 
     if (z.type === 'archer') {
       if (dist <= cfg.attackRange && z.attackCd <= 0) {
-        const los = this.physics.raycastStatic({ x: z.x, y: z.y + 0.9, z: z.z }, { x: nx, y: 0, z: nz }, dist - 0.6);
+        const los = this.physics.raycastStatic({ x: z.x, y: z.y + 0.9, z: z.z }, { x: nx, y: 0, z: nz }, dist - 0.6, rb);
         if (!los || los.meta.type === 'player') {
           z.attackCd = cfg.attackCooldown;
           const id = `proj_${this.nextEntityId++}`;
@@ -868,16 +873,54 @@ export class GameRoom {
       z.specialCd = cfg.lungeCooldown;
     }
 
+    // Замах перед ударом (0.36 с): игрок успевает увернуться перекатом, отойти или парировать щитом
+    if (z.windup > 0) {
+      rb.setLinvel({ x: 0, y: rb.linvel().y, z: 0 }, true);
+      z.windup -= dt;
+      if (z.windup <= 0) {
+        z.attackCd = cfg.attackCooldown;
+        if (dist <= cfg.attackRange + 0.55) {
+          const kb = cfg.knockback ? { x: nx * cfg.knockback, z: nz * cfg.knockback } : null;
+          this._damagePlayer(target, cfg.damage, kb);
+        }
+      }
+      return;
+    }
+
     if (dist <= cfg.attackRange) {
       rb.setLinvel({ x: 0, y: rb.linvel().y, z: 0 }, true);
       if (z.attackCd <= 0) {
-        z.attackCd = cfg.attackCooldown;
-        const kb = cfg.knockback ? { x: nx * cfg.knockback, z: nz * cfg.knockback } : null;
-        this._damagePlayer(target, cfg.damage, kb);
-        this.broadcastEvent({ kind: 'sound', sound: 'zombie_attack', x: z.x, y: z.y, z: z.z, zombieType: z.type });
+        const wallCheck = this.physics.raycastStatic({ x: z.x, y: z.y + 0.5, z: z.z }, { x: nx, y: 0, z: nz }, dist - 0.3, rb);
+        if (!wallCheck || wallCheck.meta.type === 'player') {
+          z.windup = 0.36;
+          this.broadcastEvent({ kind: 'sound', sound: 'zombie_attack', x: z.x, y: z.y, z: z.z, zombieType: z.type });
+        }
       }
     } else {
-      rb.setLinvel({ x: nx * speed, y: rb.linvel().y, z: nz * speed }, true);
+      // Разделение толпы (boids separation) + обход препятствий, чтобы зомби не слипались и не упирались в стены
+      let sepX = 0, sepZ = 0;
+      for (const other of this.zombies.values()) {
+        if (other.id === z.id) continue;
+        const odx = z.x - other.x, odz = z.z - other.z;
+        const od = Math.hypot(odx, odz);
+        const minSep = z.radius + other.radius + 0.45;
+        if (od > 0.01 && od < minSep) {
+          const push = (minSep - od) / minSep;
+          sepX += (odx / od) * push * 2.2;
+          sepZ += (odz / od) * push * 2.2;
+        }
+      }
+
+      let moveX = nx + sepX;
+      let moveZ = nz + sepZ;
+      const ahead = this.physics.raycastStatic({ x: z.x, y: z.y + 0.4, z: z.z }, { x: nx, y: 0, z: nz }, z.radius + 1.15, rb);
+      if (ahead && ahead.meta.type === 'wall') {
+        moveX += -nz * z.steerDir * 1.8;
+        moveZ += nx * z.steerDir * 1.8;
+      }
+      const mLen = Math.hypot(moveX, moveZ) || 1;
+      z.yaw = Math.atan2(-(moveX / mLen), -(moveZ / mLen));
+      rb.setLinvel({ x: (moveX / mLen) * speed, y: rb.linvel().y, z: (moveZ / mLen) * speed }, true);
     }
   }
 

@@ -18,10 +18,10 @@ export const CONFIG = {
     COYOTE_TIME: 0.14,
     JUMP_BUFFER: 0.14,
     ROLL_SPEED: 12.5,
-    ROLL_DURATION: 0.36,
-    ROLL_COOLDOWN: 1.1,
-    ROLL_STAMINA: 26,
-    ROLL_IFRAMES: 0.28,
+    ROLL_DURATION: 0.38,
+    ROLL_COOLDOWN: 0.72,
+    ROLL_STAMINA: 16,
+    ROLL_IFRAMES: 0.38,
     MAX_STAMINA: 100,
     STAMINA_REGEN: 20,
     BLOCK_STAMINA_DRAIN: 18,
@@ -64,8 +64,9 @@ export const CONFIG = {
   CLASSES: {
     swordsman: {
       name: 'Мечник',
-      maxHpBonus: 15,
-      meleeDmgMult: 1.15,
+      maxHpBonus: 30,
+      damageReduction: 0.28,
+      meleeDmgMult: 1.2,
       meleeRangeMult: 1.0,
       rangedReloadMult: 1.0,
       armorPenBonus: 0.0,
@@ -78,8 +79,9 @@ export const CONFIG = {
     },
     spearman: {
       name: 'Копейщик',
-      maxHpBonus: 5,
-      meleeDmgMult: 1.05,
+      maxHpBonus: 15,
+      damageReduction: 0.16,
+      meleeDmgMult: 1.1,
       meleeRangeMult: 1.2,
       rangedReloadMult: 1.0,
       armorPenBonus: 0.1,
@@ -120,7 +122,7 @@ export const CONFIG = {
     }
   },
   MELEE_WEAPONS: {
-    sword: { name: 'Меч', damage: 34, cooldown: 0.42, range: 2.5, arc: 1.35, stamina: 12, armorPen: 0.15, knockback: 3.0, noise: 6 },
+    sword: { name: 'Меч', damage: 38, cooldown: 0.38, range: 2.85, arc: 1.45, stamina: 12, armorPen: 0.15, knockback: 3.0, noise: 6 },
     axe: { name: 'Топор', damage: 46, cooldown: 0.62, range: 2.4, arc: 1.25, stamina: 18, armorPen: 0.25, knockback: 4.5, noise: 9 },
     mace: { name: 'Булава', damage: 42, cooldown: 0.58, range: 2.3, arc: 1.15, stamina: 16, armorPen: 0.55, knockback: 6.0, noise: 10 },
     spear: { name: 'Копьё', damage: 32, cooldown: 0.46, range: 3.6, arc: 0.65, stamina: 13, armorPen: 0.35, knockback: 4.0, noise: 6 }
