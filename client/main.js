@@ -20,6 +20,7 @@ import {
   animateCharacter,
   applyFootIK,
   createProjectileMesh,
+  createStuckArrow,
   createFirstPersonRig,
   updateFirstPersonRig,
   ZombieCorpseManager,
@@ -242,6 +243,8 @@ class GameClient {
     this.zombieMeshes = new Map();
     this._dyingMeshes = new Map();
     this._splinters = [];
+    this._stuckArrows = [];
+    this._stuckArrowLimit = 40;
     this._lastExplosion = { x: 0, z: 0, t: 0 };
     this.doorMeshes = new Map();
     this.propMeshes = new Map();
@@ -602,6 +605,8 @@ class GameClient {
     this._dyingMeshes.clear();
     for (const sp of this._splinters) { this.scene.remove(sp.mesh); sp.mesh.geometry.dispose(); }
     this._splinters = [];
+    for (const a of this._stuckArrows) this._removeStuckArrow(a);
+    this._stuckArrows = [];
 
     this._buildWallsFromGrid(map);
     this._buildRoomFloors(map);
@@ -809,7 +814,16 @@ class GameClient {
 
     for (const p of map.props) {
       let mesh;
-      if (p.kind === 'medkit') {
+      if (p.kind === 'brazier') {
+        const g = new THREE.Group();
+        const bowl = new THREE.Mesh(new THREE.CylinderGeometry(0.55, 0.32, 0.38, 8), this.mats.metal);
+        const coals = new THREE.Mesh(new THREE.CylinderGeometry(0.46, 0.4, 0.14, 8), this.mats.fire);
+        coals.position.y = 0.16;
+        const chain = new THREE.Mesh(new THREE.CylinderGeometry(0.03, 0.03, 1.35, 5), this.mats.metal);
+        chain.position.y = 0.72;
+        g.add(bowl, coals, chain);
+        mesh = g;
+      } else if (p.kind === 'medkit') {
         mesh = new THREE.Mesh(new THREE.BoxGeometry(0.55, 0.36, 0.45), medkitMat);
       } else if (p.kind === 'gold') {
         mesh = new THREE.Mesh(new THREE.DodecahedronGeometry(0.28, 0), goldMat);
@@ -1275,6 +1289,11 @@ class GameClient {
       this.net.sendAction({ type: 'throw', dir: [dir.x, dir.y, dir.z], throwSpeed: 12 });
       return;
     }
+    if (type === 'quick_ping') {
+      const pPos = this.camera.position.clone().addScaledVector(dir, 4);
+      this.net.sendAction({ type: 'ping', x: pPos.x, y: Math.max(1.2, pPos.y), z: pPos.z, label: slot || 'Внимание!' });
+      return;
+    }
     if (type === 'ping') {
       const pPos = this.camera.position.clone().addScaledVector(dir, 14);
       this.net.sendAction({ type: 'ping', x: pPos.x, y: Math.max(1.2, pPos.y), z: pPos.z, label: 'Внимание!' });
@@ -1371,6 +1390,17 @@ class GameClient {
       }
     }
 
+    const bossBar = document.getElementById('boss-bar');
+    const boss = snap.zombies?.find((z) => z.type === 'executioner' && z.hp > 0);
+    if (bossBar) {
+      if (boss) {
+        bossBar.classList.remove('hidden');
+        const bf = document.getElementById('boss-fill');
+        if (bf) bf.style.width = `${Math.max(0, (boss.hp / boss.maxHp) * 100)}%`;
+      } else {
+        bossBar.classList.add('hidden');
+      }
+    }
     const obj = document.getElementById('objective-box');
     if (snap.evacActive) {
       obj.textContent = `ОБОРОНА ПОРТА! Корабль отплывает через: ${snap.evacTimer} с`;
@@ -1570,6 +1600,15 @@ class GameClient {
       this.particles.smoke(ev.x, ev.y + 0.8, ev.z, { count: 16, rise: 2.4 });
       this.particles.spark(ev.x, ev.y + 0.5, ev.z, { count: 26, color: 0xffaa33, speed: 9, life: 0.65 });
       this.feel.trigger('melee_heavy', { scale: 1.5 });
+    } else if (ev.kind === 'arrow_stuck') {
+      this._spawnStuckArrow(ev);
+    } else if (ev.kind === 'brazier_drop') {
+      const pm = this.propMeshes.get(ev.id);
+      if (pm) { this.scene.remove(pm); this.propMeshes.delete(ev.id); }
+      this.audio.play3D('break', ev.x, 0.5, ev.z);
+      this.audio.play3D('fire', ev.x, 0.5, ev.z);
+      this.particles.spark(ev.x, 0.6, ev.z, { count: 35, color: 0xff8822, speed: 8.5, life: 0.7 });
+      this.feel.trigger('melee_heavy', { scale: 1.4 });
     } else if (ev.kind === 'helmet_pop') {
       const zm = this.zombieMeshes.get(ev.targetId);
       if (zm?.userData?.rig?.helmet) zm.userData.rig.helmet.visible = false;
@@ -1608,6 +1647,98 @@ class GameClient {
       }
       document.getElementById('end-screen').classList.remove('hidden');
     }
+  }
+
+  // WHY: B3.2: прикрепляем застрявшую стрелу к кости зомби, propMesh или стене с переводом позиции и ориентации в локальную систему
+  _spawnStuckArrow(ev) {
+    const arrow = createStuckArrow(ev.projKind || 'arrow', this.mats);
+    let parent = null;
+    const boneName = ev.bone || null;
+
+    if (ev.targetType === 'zombie' && ev.targetId) {
+      const zMesh = this.zombieMeshes.get(ev.targetId);
+      if (zMesh) {
+        const rig = zMesh.userData?.rig;
+        parent = (boneName && rig?.[boneName]) || rig?.torso || zMesh;
+      }
+    } else if (ev.targetType === 'prop' && ev.targetId) {
+      parent = this.propMeshes.get(ev.targetId) || null;
+    }
+    if (!parent) parent = this.scene;
+
+    const worldPos = new THREE.Vector3(ev.x, ev.y, ev.z);
+    const worldNormal = new THREE.Vector3(ev.nx || 0, ev.ny || 0, ev.nz || 1);
+    if (worldNormal.lengthSq() < 0.0001) worldNormal.set(0, 0, 1);
+    worldNormal.normalize();
+
+    const worldQuat = new THREE.Quaternion().setFromUnitVectors(
+      new THREE.Vector3(0, 0, -1),
+      worldNormal.clone().negate()
+    );
+
+    if (parent !== this.scene) {
+      parent.updateWorldMatrix(true, false);
+      const localPos = worldPos.clone();
+      parent.worldToLocal(localPos);
+      arrow.position.copy(localPos);
+      const pQuat = new THREE.Quaternion();
+      parent.getWorldQuaternion(pQuat);
+      arrow.quaternion.copy(pQuat.invert().multiply(worldQuat));
+    } else {
+      arrow.position.copy(worldPos);
+      arrow.quaternion.copy(worldQuat);
+    }
+
+    arrow.rotateZ(Math.random() * Math.PI * 2);
+    parent.add(arrow);
+
+    this._stuckArrows.push({
+      mesh: arrow,
+      expiresAt: performance.now() + (ev.ttl || 10000),
+      fadeStart: 0,
+      parentId: ev.targetId || null,
+      boneName
+    });
+
+    while (this._stuckArrows.length > this._stuckArrowLimit) {
+      this._removeStuckArrow(this._stuckArrows.shift());
+    }
+  }
+
+  _updateStuckArrows() {
+    const now = performance.now();
+    for (let i = this._stuckArrows.length - 1; i >= 0; i--) {
+      const a = this._stuckArrows[i];
+      if (!a.mesh || !a.mesh.parent) {
+        this._removeStuckArrow(a);
+        this._stuckArrows.splice(i, 1);
+        continue;
+      }
+      if (now < a.expiresAt) continue;
+      if (a.fadeStart === 0) a.fadeStart = now;
+      const t = (now - a.fadeStart) / 400;
+      if (t >= 1) {
+        this._removeStuckArrow(a);
+        this._stuckArrows.splice(i, 1);
+        continue;
+      }
+      a.mesh.traverse((c) => {
+        if (c.isMesh && c.material) {
+          c.material.transparent = true;
+          c.material.opacity = 1 - t;
+        }
+      });
+    }
+  }
+
+  _removeStuckArrow(entry) {
+    if (!entry?.mesh) return;
+    entry.mesh.parent?.remove(entry.mesh);
+    entry.mesh.traverse((c) => {
+      if (!c.isMesh) return;
+      c.geometry?.dispose();
+      c.material?.dispose();
+    });
   }
 
   _spawnDamageNumber(x, y, z, dmg, isCrit, isSelf) {
@@ -2294,6 +2425,7 @@ class GameClient {
     }
 
     this.corpses.update(visDt);
+    this._updateStuckArrows();
     for (let si = this._splinters.length - 1; si >= 0; si--) {
       const sp = this._splinters[si];
       sp.age += visDt;

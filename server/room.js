@@ -372,13 +372,34 @@ export class GameRoom {
         }
       }
 
+      const stuckKind = p.ranged === 'crossbow' ? 'bolt' : p.ranged === 'fire_arrow' ? 'fire_arrow' : 'arrow';
       if (bestZ) {
         const dmg = calcRangedDamage(p.ranged, p.cls, CONFIG.ZOMBIES[bestZ.type].armor, headshot);
         this._damageZombie(bestZ, dmg, p.id, { x: dir.x * 4, z: dir.z * 4 }, headshot);
+        const hx = rayStart.x + dir.x * bestDist, hy = rayStart.y + dir.y * bestDist, hz = rayStart.z + dir.z * bestDist;
+        this.broadcastEvent({
+          kind: 'arrow_stuck', projKind: stuckKind, x: hx, y: hy, z: hz,
+          nx: -dir.x, ny: -dir.y, nz: -dir.z,
+          targetType: 'zombie', targetId: bestZ.id, bone: headshot ? 'head' : 'torso',
+          ttl: stuckKind === 'fire_arrow' ? 6000 : 10000
+        });
       } else if (wallHit && wallHit.meta.type === 'prop') {
-        this._damageProp(wallHit.meta.id, w.damage, wallHit.x, wallHit.y, wallHit.z, {
+        const broken = this._damageProp(wallHit.meta.id, w.damage, wallHit.x, wallHit.y, wallHit.z, {
           playerId: p.id,
           impulse: { x: dir.x * 10, y: 2, z: dir.z * 10 }
+        });
+        if (!broken) {
+          const n = wallHit.normal || { x: -dir.x, y: -dir.y, z: -dir.z };
+          this.broadcastEvent({
+            kind: 'arrow_stuck', projKind: stuckKind, x: wallHit.x, y: wallHit.y, z: wallHit.z,
+            nx: n.x, ny: n.y, nz: n.z, targetType: 'prop', targetId: wallHit.meta.id, bone: null, ttl: 10000
+          });
+        }
+      } else if (wallHit && (wallHit.meta.type === 'wall' || wallHit.meta.type === 'door')) {
+        const n = wallHit.normal || { x: -dir.x, y: -dir.y, z: -dir.z };
+        this.broadcastEvent({
+          kind: 'arrow_stuck', projKind: stuckKind, x: wallHit.x, y: wallHit.y, z: wallHit.z,
+          nx: n.x, ny: n.y, nz: n.z, targetType: 'wall', targetId: null, bone: null, ttl: 10000
         });
       }
     } else {
@@ -672,15 +693,19 @@ export class GameRoom {
     if (!up) return;
     if (!p.upgradeLevels) p.upgradeLevels = { blade: 0, quiver: 0, vitality: 0 };
     const lvl = p.upgradeLevels[upgradeId] || 0;
-    // WHY: Лимит 3 уровня и рост цены убирают бесконечную прокачку HP до 400+ и спам в чат
-    if (upgradeId !== 'quiver' && lvl >= 3) return;
-    const cost = Math.round(up.cost * (1 + lvl * 0.6));
+    // WHY: Лимиты уровней и рост цены сохраняют баланс кузницы
+    const maxLvl = upgradeId === 'fire_arrows' ? 1 : upgradeId === 'heavy_shield' ? 2 : (upgradeId === 'quiver' || upgradeId === 'grenadier') ? 99 : 3;
+    if (lvl >= maxLvl) return;
+    const cost = Math.round(up.cost * (1 + lvl * 0.5));
     if (p.gold < cost) return;
     p.gold -= cost;
     p.upgradeLevels[upgradeId] = lvl + 1;
     if (upgradeId === 'blade') p.dmgBonus = +(p.dmgBonus + 0.25).toFixed(2);
     else if (upgradeId === 'quiver') p.ammo = Math.round(CONFIG.RANGED_WEAPONS[p.ranged].ammoMax * 1.5);
     else if (upgradeId === 'vitality') { p.maxHp += 30; p.hp = Math.min(p.maxHp, p.hp + 45); }
+    else if (upgradeId === 'fire_arrows') { p.ranged = 'fire_arrow'; p.ammo = CONFIG.RANGED_WEAPONS.fire_arrow.ammoMax; }
+    else if (upgradeId === 'grenadier') { p.cons.oil_pot = (p.cons.oil_pot || 0) + 2; p.cons.torch = (p.cons.torch || 0) + 2; }
+    else if (upgradeId === 'heavy_shield') { p.blockBonus = Math.min(0.25, (p.blockBonus || 0) + 0.12); }
     this.broadcastEvent({ kind: 'sound', sound: 'heal', x: p.x, y: p.y, z: p.z });
     this.io.to(this.code).emit(MSG.CHAT_BROADCAST, { sender: 'КУЗНИЦА', text: `${p.name}: ${up.name} (ур. ${lvl + 1})` });
   }
@@ -707,6 +732,18 @@ export class GameRoom {
       if (pl.heldPropId === propId) pl.heldPropId = null;
     }
 
+    if (pr.kind === 'brazier') {
+      this.broadcastEvent({ kind: 'brazier_drop', id: pr.id, x: res.x, y: res.y, z: res.z });
+      for (const zmb of [...this.zombies.values()]) {
+        if (dist2D(res.x, res.z, zmb.x, zmb.z) <= 3.8) {
+          zmb.burning = Math.max(zmb.burning, 5.0);
+          this._damageZombie(zmb, 95, opts.playerId || null, null, false);
+        }
+      }
+      const fid = `fire_${this.nextEntityId++}`;
+      this.fires.set(fid, { id: fid, x: res.x, y: 0.08, z: res.z, r: 4.0, burning: true, ttl: 9.0 });
+      return true;
+    }
     const isPowder = pr.kind === 'powder_barrel';
     this.physics.impulsePropsInRadius(res.x, res.z, isPowder ? 4.0 : 2.5, isPowder ? 200 : 60, pr.id);
     this.broadcastEvent({ kind: 'prop_break', id: pr.id, propKind: pr.kind, x: res.x, y: res.y + 0.3, z: res.z });
@@ -1567,17 +1604,35 @@ export class GameRoom {
             { x: segDx / segLen, y: segDy / segLen, z: segDz / segLen },
             segLen
           );
+          const isArrowProj = pr.kind === 'bow' || pr.kind === 'arrow' || pr.kind === 'fire_arrow' || pr.kind === 'bone_arrow' || pr.kind === 'bolt' || pr.kind === 'crossbow';
+          const stuckKind = pr.kind === 'bow' ? 'arrow' : pr.kind === 'crossbow' ? 'bolt' : pr.kind;
           if (wallHit && (wallHit.meta.type === 'wall' || wallHit.meta.type === 'door')) {
+            if (isArrowProj) {
+              const n = wallHit.normal || { x: -segDx / segLen, y: -segDy / segLen, z: -segDz / segLen };
+              this.broadcastEvent({
+                kind: 'arrow_stuck', projKind: stuckKind, x: wallHit.x, y: wallHit.y, z: wallHit.z,
+                nx: n.x, ny: n.y, nz: n.z, targetType: 'wall', targetId: null, bone: null,
+                ttl: stuckKind === 'fire_arrow' ? 6000 : 10000
+              });
+            }
             hit = true;
           } else if (!pr.fromZombie) {
             const propHit = this.physics.raycastProps({ x: pr.x, y: pr.y, z: pr.z }, { x: nx, y: ny, z: nz });
             if (propHit) {
               const wp = CONFIG.RANGED_WEAPONS[pr.kind];
               const pDmg = (wp ? wp.damage : pr.damage || 25) * (pr.dmgScale || 1.0);
-              this._damageProp(propHit.propId, pDmg, propHit.x, propHit.y, propHit.z, {
+              const broken = this._damageProp(propHit.propId, pDmg, propHit.x, propHit.y, propHit.z, {
                 playerId: pr.ownerId,
                 impulse: { x: segDx / segLen * 8, y: 1.5, z: segDz / segLen * 8 }
               });
+              if (isArrowProj && !broken) {
+                this.broadcastEvent({
+                  kind: 'arrow_stuck', projKind: stuckKind, x: propHit.x, y: propHit.y, z: propHit.z,
+                  nx: -segDx / segLen, ny: -segDy / segLen, nz: -segDz / segLen,
+                  targetType: 'prop', targetId: propHit.propId, bone: null,
+                  ttl: stuckKind === 'fire_arrow' ? 6000 : 10000
+                });
+              }
               hit = true;
             }
           }
@@ -1596,12 +1651,24 @@ export class GameRoom {
         } else {
           for (const z of this.zombies.values()) {
             if (dist3D(nx, ny, nz, z.x, z.y + 0.4, z.z) < z.radius + 0.45) {
+              const isHead = ny > z.y + 0.55;
               const dmg = pr.isThrowable
                 ? pr.damage
-                : Math.round(calcRangedDamage(pr.kind, pr.ownerCls, CONFIG.ZOMBIES[z.type].armor, ny > z.y + 0.55) * (pr.dmgScale || 1));
-              this._damageZombie(z, dmg, pr.ownerId);
+                : Math.round(calcRangedDamage(pr.kind, pr.ownerCls, CONFIG.ZOMBIES[z.type].armor, isHead) * (pr.dmgScale || 1));
+              this._damageZombie(z, dmg, pr.ownerId, null, isHead);
               if (pr.fire) z.burning = CONFIG.SURVIVAL.FIRE_DURATION;
               if (pr.stun) z.stunned = Math.max(z.stunned, pr.stun);
+              const isArrowProj = pr.kind === 'bow' || pr.kind === 'arrow' || pr.kind === 'fire_arrow' || pr.kind === 'bone_arrow' || pr.kind === 'bolt';
+              if (isArrowProj && z.hp > 0) {
+                const vLen = Math.hypot(pr.vx, pr.vy, pr.vz) || 1;
+                const stuckKind = pr.kind === 'bow' ? 'arrow' : pr.kind;
+                this.broadcastEvent({
+                  kind: 'arrow_stuck', projKind: stuckKind, x: nx, y: ny, z: nz,
+                  nx: -pr.vx / vLen, ny: -pr.vy / vLen, nz: -pr.vz / vLen,
+                  targetType: 'zombie', targetId: z.id, bone: isHead ? 'head' : 'torso',
+                  ttl: stuckKind === 'fire_arrow' ? 6000 : 10000
+                });
+              }
               hit = true;
               break;
             }

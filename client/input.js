@@ -113,6 +113,9 @@ export class InputManager {
         }
       }
       if (e.code === 'KeyG') this.onAction('ping');
+      if (e.code === 'KeyZ') this.onAction('quick_ping', 'За мной!');
+      if (e.code === 'KeyX') this.onAction('quick_ping', 'Нужна помощь!');
+      if (e.code === 'KeyC') this.onAction('quick_ping', 'Опасность / Босс!');
       if (e.code === 'KeyB') this.onAction('toggle_forge');
       if (e.code === 'Digit1') this.onAction('throw', 1);
       if (e.code === 'Digit2') this.onAction('throw', 2);

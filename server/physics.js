@@ -333,16 +333,29 @@ export class PhysicsWorld {
 
   raycastStatic(origin, dir, maxDist, excludeBody = null) {
     const ray = new RAPIER.Ray(origin, dir);
-    const hit = excludeBody
-      ? this.world.castRay(ray, maxDist, true, undefined, undefined, undefined, excludeBody)
-      : this.world.castRay(ray, maxDist, true);
+    let hit = null;
+    try {
+      if (typeof this.world.castRayAndGetNormal === 'function') {
+        hit = excludeBody
+          ? this.world.castRayAndGetNormal(ray, maxDist, true, undefined, undefined, undefined, excludeBody)
+          : this.world.castRayAndGetNormal(ray, maxDist, true);
+      }
+    } catch {}
+    if (!hit) {
+      hit = excludeBody
+        ? this.world.castRay(ray, maxDist, true, undefined, undefined, undefined, excludeBody)
+        : this.world.castRay(ray, maxDist, true);
+    }
     if (!hit) return null;
+    const toi = hit.toi ?? hit.timeOfImpact ?? 0;
     const meta = this.colliderToEntity.get(hit.collider.handle) || { type: 'world', id: null };
     return {
-      toi: hit.toi,
-      x: origin.x + dir.x * hit.toi,
-      y: origin.y + dir.y * hit.toi,
-      z: origin.z + dir.z * hit.toi,
+      toi,
+      t: toi,
+      normal: hit.normal ? { x: hit.normal.x, y: hit.normal.y, z: hit.normal.z } : null,
+      x: origin.x + dir.x * toi,
+      y: origin.y + dir.y * toi,
+      z: origin.z + dir.z * toi,
       meta
     };
   }

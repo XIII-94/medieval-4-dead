@@ -208,3 +208,29 @@ input[type="text"] {
   border-bottom: 24px solid rgba(235, 36, 36, 0.9);
   filter: drop-shadow(0 0 8px rgba(255, 40, 40, 0.85));
 }
+
+#boss-bar {
+  position: fixed; top: 54px; left: 50%; transform: translateX(-50%);
+  width: 340px; text-align: center; pointer-events: none; z-index: 25;
+}
+#boss-name {
+  font-family: 'Cinzel', serif; font-size: 14px; font-weight: 800; letter-spacing: 2px;
+  color: #ff6655; text-shadow: 0 2px 6px #000; margin-bottom: 4px;
+}
+.boss-track {
+  height: 10px; background: rgba(20, 10, 12, 0.85); border: 1px solid #8a2c2c; border-radius: 3px; overflow: hidden;
+}
+#boss-fill {
+  height: 100%; width: 100%; background: linear-gradient(90deg, #a81c1c, #ff5533); transition: width 0.15s;
+}
+#parry-buff {
+  position: fixed; top: calc(50% + 36px); left: 50%; transform: translateX(-50%);
+  font-size: 12px; font-weight: 700; color: #ffe680; text-shadow: 0 0 8px #ffaa00;
+  pointer-events: none; z-index: 25;
+}
+#reload-bar {
+  position: fixed; top: calc(50% + 22px); left: 50%; transform: translateX(-50%);
+  width: 56px; height: 5px; background: rgba(0,0,0,0.65); border: 1px solid rgba(255,255,255,0.25);
+  border-radius: 3px; overflow: hidden; pointer-events: none; z-index: 25;
+}
+#reload-fill { height: 100%; width: 0%; background: #ffcf4d; }

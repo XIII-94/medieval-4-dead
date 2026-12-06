@@ -192,51 +192,56 @@ export function generateMapL4D(seed) {
   // Небольшой seed-джиттер размеров (±1 ячейка) без пересечений
   const j1 = rng.int(0, 1);
   const j2 = rng.int(0, 1);
+  // WHY: Зеркалирование по оси X по сиду даёт 2 разных направления маршрута при гарантированной 4-связности
+  const mirrorX = rng.next() > 0.5;
+  const mx = (c, w = 1) => (mirrorX ? (GRID_COLS - c - w) : c);
+  const mAddRoom = (id, c1, r1, w, h, type, biome, extra = {}) => addRoom(id, mx(c1, w), r1, w, h, type, biome, extra);
+  const mConnect = (fromId, toId, cells, opts = {}) => connectRooms(fromId, toId, cells.map((pt) => ({ c: mx(pt.c, 1), r: pt.r })), opts);
 
   // Глава 1: Деревня (village)
-  addRoom('start', 2, 2, 5, 5, 'normal', 'village', { segment: 0 });
-  addRoom('village_hall', 9, 2, 5 + j1, 5, 'normal', 'village', { segment: 0 });
-  addRoom('branch_village', 2, 9, 3, 3, 'branch', 'village', { segment: 0 });
-  addRoom('safe_1', 17, 2, 3, 3, 'safe', 'village', { segment: 0, checkpointIndex: 1 });
+  mAddRoom('start', 2, 2, 5, 5, 'normal', 'village', { segment: 0 });
+  mAddRoom('village_hall', 9, 2, 5 + j1, 5, 'normal', 'village', { segment: 0 });
+  mAddRoom('branch_village', 2, 9, 3, 3, 'branch', 'village', { segment: 0 });
+  mAddRoom('safe_1', 17, 2, 3, 3, 'safe', 'village', { segment: 0, checkpointIndex: 1 });
 
   // Глава 2: Лес (forest)
-  addRoom('forest_entry', 22, 2, 6, 5, 'normal', 'forest', { segment: 1 });
-  addRoom('forest_clearing', 22, 9, 6, 5 + j2, 'normal', 'forest', { segment: 1 });
+  mAddRoom('forest_entry', 22, 2, 6, 5, 'normal', 'forest', { segment: 1 });
+  mAddRoom('forest_clearing', 22, 9, 6, 5 + j2, 'normal', 'forest', { segment: 1 });
 
   // Глава 3: Прямой мост через реку (bridge) + Safe Room 2
-  const bridgeRoom = addRoom('bridge_span', 14, 10, 7, 3, 'bridge', 'bridge', { segment: 2 });
-  addRoom('safe_2', 10, 10, 3, 3, 'safe', 'bridge', { segment: 2, checkpointIndex: 2 });
-  addRoom('forest_ruins', 2, 13, 6, 6, 'normal', 'forest', { segment: 1 });
-  addRoom('branch_forest', 15, 15, 3, 3, 'branch', 'forest', { segment: 1 });
+  const bridgeRoom = mAddRoom('bridge_span', 14, 10, 7, 3, 'bridge', 'bridge', { segment: 2 });
+  mAddRoom('safe_2', 10, 10, 3, 3, 'safe', 'bridge', { segment: 2, checkpointIndex: 2 });
+  mAddRoom('forest_ruins', 2, 13, 6, 6, 'normal', 'forest', { segment: 1 });
+  mAddRoom('branch_forest', 15, 15, 3, 3, 'branch', 'forest', { segment: 1 });
 
   // Глава 4: Замок и порт (castle_port) + Safe Room 3 + Evac
-  addRoom('castle_hall', 2, 21, 7, 6, 'normal', 'castle_port', { segment: 3 });
-  addRoom('branch_castle', 10, 16, 3, 3, 'branch', 'castle_port', { segment: 3 });
-  addRoom('safe_3', 11, 22, 3, 3, 'safe', 'castle_port', { segment: 3, checkpointIndex: 3 });
-  addRoom('port_yard', 16, 21, 3, 6, 'normal', 'castle_port', { segment: 3 });
-  const evacRoom = addRoom('evac', 20, 19, 9, 10, 'evac', 'castle_port', { segment: 3 });
+  mAddRoom('castle_hall', 2, 21, 7, 6, 'normal', 'castle_port', { segment: 3 });
+  mAddRoom('branch_castle', 10, 16, 3, 3, 'branch', 'castle_port', { segment: 3 });
+  mAddRoom('safe_3', 11, 22, 3, 3, 'safe', 'castle_port', { segment: 3, checkpointIndex: 3 });
+  mAddRoom('port_yard', 16, 21, 3, 6, 'normal', 'castle_port', { segment: 3 });
+  const evacRoom = mAddRoom('evac', 20, 19, 9, 10, 'evac', 'castle_port', { segment: 3 });
 
   // Коридоры и порталы (2 ячейки шириной на основном пути, 1-2 в ветках)
-  connectRooms('start', 'village_hall', [{ c: 7, r: 3 }, { c: 7, r: 4 }, { c: 8, r: 3 }, { c: 8, r: 4 }], { withDoor: true, segment: 0 });
-  connectRooms('start', 'branch_village', [{ c: 3, r: 7 }, { c: 3, r: 8 }], { withDoor: false, segment: 0 });
-  connectRooms('village_hall', 'safe_1', [
+  mConnect('start', 'village_hall', [{ c: 7, r: 3 }, { c: 7, r: 4 }, { c: 8, r: 3 }, { c: 8, r: 4 }], { withDoor: true, segment: 0 });
+  mConnect('start', 'branch_village', [{ c: 3, r: 7 }, { c: 3, r: 8 }], { withDoor: false, segment: 0 });
+  mConnect('village_hall', 'safe_1', [
     { c: 14 + j1, r: 3 }, { c: 15, r: 3 }, { c: 16, r: 3 }
   ], { safeDoor: true, segment: 0 });
-  connectRooms('safe_1', 'forest_entry', [{ c: 20, r: 3 }, { c: 21, r: 3 }], { safeDoor: true, segment: 1 });
-  connectRooms('forest_entry', 'forest_clearing', [{ c: 24, r: 7 }, { c: 25, r: 7 }, { c: 24, r: 8 }, { c: 25, r: 8 }], { withDoor: true, segment: 1 });
+  mConnect('safe_1', 'forest_entry', [{ c: 20, r: 3 }, { c: 21, r: 3 }], { safeDoor: true, segment: 1 });
+  mConnect('forest_entry', 'forest_clearing', [{ c: 24, r: 7 }, { c: 25, r: 7 }, { c: 24, r: 8 }, { c: 25, r: 8 }], { withDoor: true, segment: 1 });
 
   // Прямой мост соединяет forest_clearing (восток) и safe_2 (запад)
-  connectRooms('forest_clearing', 'bridge_span', [{ c: 21, r: 10 }, { c: 21, r: 11 }, { c: 21, r: 12 }], { withDoor: false, segment: 2 });
-  connectRooms('bridge_span', 'safe_2', [{ c: 13, r: 11 }], { safeDoor: true, segment: 2 });
+  mConnect('forest_clearing', 'bridge_span', [{ c: 21, r: 10 }, { c: 21, r: 11 }, { c: 21, r: 12 }], { withDoor: false, segment: 2 });
+  mConnect('bridge_span', 'safe_2', [{ c: 13, r: 11 }], { safeDoor: true, segment: 2 });
 
   // После safe_2 — руины и спуск к замку
-  connectRooms('safe_2', 'forest_ruins', [{ c: 9, r: 11 }, { c: 8, r: 11 }, { c: 7, r: 12 }, { c: 8, r: 12 }], { safeDoor: true, segment: 2 });
-  connectRooms('forest_clearing', 'branch_forest', [{ c: 22, r: 14 }, { c: 21, r: 14 }, { c: 21, r: 15 }, { c: 20, r: 15 }, { c: 19, r: 15 }, { c: 18, r: 15 }], { withDoor: false, segment: 1 });
-  connectRooms('forest_ruins', 'castle_hall', [{ c: 5, r: 19 }, { c: 6, r: 19 }, { c: 5, r: 20 }, { c: 6, r: 20 }], { withDoor: true, segment: 3 });
-  connectRooms('castle_hall', 'branch_castle', [{ c: 8, r: 20 }, { c: 9, r: 20 }, { c: 10, r: 19 }, { c: 9, r: 19 }], { withDoor: false, segment: 3 });
-  connectRooms('castle_hall', 'safe_3', [{ c: 9, r: 23 }, { c: 10, r: 23 }], { safeDoor: true, segment: 3 });
-  connectRooms('safe_3', 'port_yard', [{ c: 14, r: 23 }, { c: 15, r: 23 }], { safeDoor: true, segment: 3 });
-  connectRooms('port_yard', 'evac', [{ c: 19, r: 23 }, { c: 19, r: 24 }], { withDoor: true, wide: true, segment: 3 });
+  mConnect('safe_2', 'forest_ruins', [{ c: 9, r: 11 }, { c: 8, r: 11 }, { c: 7, r: 12 }, { c: 8, r: 12 }], { safeDoor: true, segment: 2 });
+  mConnect('forest_clearing', 'branch_forest', [{ c: 22, r: 14 }, { c: 21, r: 14 }, { c: 21, r: 15 }, { c: 20, r: 15 }, { c: 19, r: 15 }, { c: 18, r: 15 }], { withDoor: false, segment: 1 });
+  mConnect('forest_ruins', 'castle_hall', [{ c: 5, r: 19 }, { c: 6, r: 19 }, { c: 5, r: 20 }, { c: 6, r: 20 }], { withDoor: true, segment: 3 });
+  mConnect('castle_hall', 'branch_castle', [{ c: 8, r: 20 }, { c: 9, r: 20 }, { c: 10, r: 19 }, { c: 9, r: 19 }], { withDoor: false, segment: 3 });
+  mConnect('castle_hall', 'safe_3', [{ c: 9, r: 23 }, { c: 10, r: 23 }], { safeDoor: true, segment: 3 });
+  mConnect('safe_3', 'port_yard', [{ c: 14, r: 23 }, { c: 15, r: 23 }], { safeDoor: true, segment: 3 });
+  mConnect('port_yard', 'evac', [{ c: 19, r: 23 }, { c: 19, r: 24 }], { withDoor: true, wide: true, segment: 3 });
 
   // Сохраняем tiles как обычный массив (900 байт), чтобы Socket.IO сериализовал его без потерь
   map.grid.tiles = Array.from(tiles);
@@ -393,6 +398,16 @@ export function generateMapL4D(seed) {
 
       if (room.id !== 'start') {
         map.zombieSpawners.push({ x: room.centerX, y: 1.1, z: room.centerZ, segment: segIdx, roomId: room.id });
+      }
+
+      // WHY: Подвесные жаровни в крупных залах — выстрел сбивает их на головы зомби, разливая огонь
+      if (room.id === 'village_hall' || room.id === 'castle_hall' || room.id === 'port_yard') {
+        map.props.push({
+          id: nextId('brazier'), kind: 'brazier',
+          x: room.centerX, y: WALL_H - 1.2, z: room.centerZ,
+          sx: 1.1, sy: 0.7, sz: 1.1,
+          hp: CONFIG.DESTRUCTIBLES.brazier.hp, segment: segIdx, roomId: room.id
+        });
       }
 
       // Интерактивные физические бочки и ящики по углам комнаты (не перекрывают порталы)

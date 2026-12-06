@@ -195,7 +195,8 @@ export const CONFIG = {
     fence: { hp: 55, mass: 0 },
     medkit: { hp: 0, mass: 0 },
     weapon_cache: { hp: 0, mass: 0 },
-    gold: { hp: 0, mass: 0 }
+    gold: { hp: 0, mass: 0 },
+    brazier: { hp: 15, mass: 0 }
   },
   GRAPHICS: {
     MAX_DPR: 2,
@@ -328,8 +329,11 @@ export const CONFIG = {
     nightmare: { name: 'Кошмар',    hpMult: 1.4,  dmgMult: 1.35, hordeMult: 1.35 }
   },
   UPGRADES: {
-    blade:    { name: 'Заточка (+25% урон)', cost: 40 },
-    quiver:   { name: 'Колчан (+50% стрел)', cost: 35 },
-    vitality: { name: 'Закалка (+30 HP)',    cost: 45 }
+    blade:        { name: 'Заточка (+25% урон)', cost: 40 },
+    quiver:       { name: 'Колчан (+50% стрел)', cost: 35 },
+    vitality:     { name: 'Закалка (+30 HP)',    cost: 45 },
+    fire_arrows:  { name: 'Огненные стрелы',     cost: 55 },
+    grenadier:    { name: 'Набор гренадера (+2 масла/факела)', cost: 40 },
+    heavy_shield: { name: 'Тяжёлый щит (+15% блок)', cost: 50 }
   }
 };

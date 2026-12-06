@@ -2005,3 +2005,53 @@ export class BloodDecalPool {
     }
   }
 }
+
+// WHY: B2.1: упрощённый меш застрявшей стрелы/болта (origin = кончик, клонированные материалы для безопасного fade-out)
+export function createStuckArrow(kind, mats = SHARED_MATS) {
+  const group = new THREE.Group();
+  const woodMat = (mats?.wood || SHARED_MATS.wood).clone();
+  woodMat.transparent = true;
+  const metalMat = (mats?.metal || SHARED_MATS.steel).clone();
+  metalMat.transparent = true;
+
+  if (kind === 'bolt') {
+    const shaft = new THREE.Mesh(new THREE.CylinderGeometry(0.008, 0.008, 0.30, 5), metalMat);
+    shaft.rotation.x = Math.PI / 2;
+    shaft.position.z = -0.15;
+    group.add(shaft);
+
+    const tip = new THREE.Mesh(new THREE.ConeGeometry(0.012, 0.04, 4), metalMat.clone());
+    tip.rotation.x = -Math.PI / 2;
+    tip.position.z = -0.32;
+    group.add(tip);
+  } else {
+    const shaftMat = kind === 'bone_arrow' ? SHARED_MATS.bone.clone() : woodMat;
+    shaftMat.transparent = true;
+    const shaft = new THREE.Mesh(new THREE.CylinderGeometry(0.006, 0.006, 0.55, 4), shaftMat);
+    shaft.rotation.x = Math.PI / 2;
+    shaft.position.z = -0.275;
+    group.add(shaft);
+
+    const tipMat = kind === 'fire_arrow'
+      ? new THREE.MeshBasicMaterial({ color: 0xff8822, transparent: true, opacity: 0.9 })
+      : metalMat;
+    const tip = new THREE.Mesh(new THREE.ConeGeometry(0.012, 0.05, 4), tipMat);
+    tip.rotation.x = -Math.PI / 2;
+    tip.position.z = -0.58;
+    group.add(tip);
+
+    const fletchBase = kind === 'fire_arrow' ? SHARED_MATS.fletchFire : SHARED_MATS.fletch;
+    for (let i = 0; i < 3; i++) {
+      const fMat = fletchBase.clone();
+      fMat.transparent = true;
+      const fletch = new THREE.Mesh(new THREE.BoxGeometry(0.004, 0.05, 0.08), fMat);
+      const angle = (i / 3) * Math.PI * 2;
+      fletch.position.set(Math.cos(angle) * 0.018, Math.sin(angle) * 0.018, -0.01);
+      fletch.rotation.z = angle;
+      group.add(fletch);
+    }
+  }
+
+  group.userData.arrowKind = kind;
+  return group;
+}
