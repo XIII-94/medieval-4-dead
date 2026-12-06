@@ -52,7 +52,7 @@ export class PhysicsWorld {
         ? RAPIER.RigidBodyDesc.dynamic().setTranslation(p.x, p.y, p.z).setLinearDamping(1.8).setAngularDamping(2.0)
         : RAPIER.RigidBodyDesc.fixed().setTranslation(p.x, p.y, p.z);
       const rb = this.world.createRigidBody(desc);
-      const colDesc = p.kind === 'barrel'
+      const colDesc = (p.kind === 'barrel' || p.kind === 'powder_barrel')
         ? RAPIER.ColliderDesc.cylinder(p.sy / 2, p.sx / 2).setMass(cfg.mass)
         : RAPIER.ColliderDesc.cuboid(p.sx / 2, p.sy / 2, p.sz / 2).setMass(cfg.mass || 1);
       const col = this.world.createCollider(colDesc, rb);

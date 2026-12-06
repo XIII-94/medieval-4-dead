@@ -121,13 +121,13 @@ export function generateMap(seed) {
 
     const propCount = biome === 'bridge' ? 10 : 16;
     for (let i = 0; i < propCount; i++) {
-      const kind = rng.pick(['barrel', 'crate', 'fence']);
+      const kind = rng.pick(['barrel', 'powder_barrel', 'crate', 'fence']);
       const px = rng.range(-segHalfW + 2.2, segHalfW - 2.2);
       const pz = rng.range(startZ + 10, endZ - 10);
       if (biome === 'bridge' && Math.abs(pz - (startZ + segLen * 0.52)) < 9) continue;
       map.props.push({
         id: nextId(kind), kind, x: px,
-        y: kind === 'barrel' ? 0.65 : kind === 'crate' ? 0.6 : 0.75, z: pz,
+        y: (kind === 'barrel' || kind === 'powder_barrel') ? 0.65 : kind === 'crate' ? 0.6 : 0.75, z: pz,
         sx: kind === 'fence' ? 2.6 : 1.0, sy: kind === 'fence' ? 1.3 : 1.1, sz: kind === 'fence' ? 0.3 : 1.0,
         hp: CONFIG.DESTRUCTIBLES[kind].hp, segment: segIdx
       });

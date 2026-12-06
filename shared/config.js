@@ -172,6 +172,7 @@ export const CONFIG = {
   DESTRUCTIBLES: {
     door: { hp: 120, stages: [120, 75, 30] },
     barrel: { hp: 35, mass: 18, explosive: false },
+    powder_barrel: { hp: 25, mass: 20, explosive: true, radius: 6.5, damage: 165 },
     crate: { hp: 45, mass: 24 },
     fence: { hp: 55, mass: 0 }
   },
@@ -243,5 +244,15 @@ export const CONFIG = {
     POOL_SIZES: { spark: 300, blood: 400, smoke: 200, dust: 300, leaf: 150, ash: 150, fireWisp: 200 },
     AMBIENT_COUNT: 200,
     EMIT_MULTIPLIERS: { low: 0.25, medium: 0.5, high: 1.0 }
+  },
+  DIFFICULTIES: {
+    recruit:   { name: 'Ополченец', hpMult: 0.75, dmgMult: 0.7,  hordeMult: 0.75 },
+    knight:    { name: 'Рыцарь',    hpMult: 1.0,  dmgMult: 1.0,  hordeMult: 1.0 },
+    nightmare: { name: 'Кошмар',    hpMult: 1.4,  dmgMult: 1.35, hordeMult: 1.35 }
+  },
+  UPGRADES: {
+    blade:    { name: 'Заточка (+25% урон)', cost: 40 },
+    quiver:   { name: 'Колчан (+50% стрел)', cost: 35 },
+    vitality: { name: 'Закалка (+30 HP)',    cost: 45 }
   }
 };

@@ -48,6 +48,7 @@
           <button id="btn-invite" class="btn small">Пригласить (URL)</button>
         </div>
 
+        <div class="diff-row"><label>Сложность: <select id="difficulty-select"><option value="recruit">Ополченец (Легко)</option><option value="knight" selected>Рыцарь (Норма)</option><option value="nightmare">Кошмар (Сложно)</option></select></label></div>
         <div class="class-picker">
           <button class="cls-btn" data-cls="swordsman">Мечник<small>+15% ближн. бой · Щит</small></button>
           <button class="cls-btn" data-cls="spearman">Копейщик<small>+20% дальн. · Стамина</small></button>
@@ -82,13 +83,15 @@
     <div id="top-bar">
       <div id="objective-box">Цель: доберитесь до корабля в порту</div>
       <div id="stats-box">
-        <span id="ping-display">0 мс</span> · <span id="fps-display">60 FPS</span> · <button id="quality-indicator" title="Настройки качества">AUTO · ULTRA</button>
+        <span id="gold-display">🪙 0</span> · <span id="ping-display">0 мс</span> · <span id="fps-display">60 FPS</span> · <button id="quality-indicator" title="Настройки качества">AUTO · ULTRA</button>
       </div>
     </div>
 
     <div id="banner-alert" class="hidden"></div>
     <div id="kill-feed"></div>
     <div id="damage-layer"></div>
+    <div id="world-markers"></div>
+    <div id="forge-panel" class="hidden"><div class="panel forge-box"><h3>КУЗНИЦА (Золото: <span id="forge-gold">0</span>)</h3><div class="row"><button class="btn" data-up="blade">Заточка +25% (40)</button><button class="btn" data-up="quiver">Колчан +50% (35)</button><button class="btn" data-up="vitality">Закалка +30 HP (45)</button></div><small>Нажмите B чтобы закрыть</small></div></div>
     <div id="debug-overlay" class="hidden"></div>
     <div id="team-panel"></div>
     <canvas id="minimap" width="150" height="150"></canvas>
@@ -136,6 +139,7 @@
     <div class="panel">
       <h1 id="end-title">ПОБЕДА</h1>
       <p id="end-desc"></p>
+      <table id="stats-table"><thead><tr><th>Герой</th><th>Убийства</th><th>Хедшоты</th><th>Спасения</th><th>Босс</th></tr></thead><tbody></tbody></table>
       <button id="btn-restart" class="btn primary">Начать заново</button>
     </div>
   </div>

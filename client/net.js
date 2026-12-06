@@ -38,6 +38,7 @@ export class NetClient {
   createRoom(name) { this.socket.emit(MSG.ROOM_CREATE, { name }); }
   joinRoom(code, name) { this.socket.emit(MSG.ROOM_JOIN, { code, name }); }
   selectClass(cls) { this.socket.emit(MSG.LOBBY_SELECT_CLASS, { cls }); }
+  setDifficulty(difficulty) { this.socket.emit(MSG.LOBBY_DIFFICULTY, { difficulty }); }
   toggleReady() { this.socket.emit(MSG.LOBBY_READY); }
   startGame() { this.socket.emit(MSG.LOBBY_START); }
   restart() { this.socket.emit(MSG.RESTART); }

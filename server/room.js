@@ -28,6 +28,7 @@ export class GameRoom {
     this.snapAccum = 0;
     this.serverTime = 0;
     this.hostId = null;
+    this.difficulty = 'knight';
   }
 
   addPlayer(socket, name) {
@@ -79,7 +80,8 @@ export class GameRoom {
       state: 'alive', reviveProg: 0,
       melee: c.startMelee, ranged: c.startRanged, ammo: rangedCfg.ammoMax,
       cons: { ...c.startConsumables }, hasShield: c.hasShield,
-      blocking: false, rolling: false, rollTimer: 0, rollCd: 0,
+      blocking: false, blockStartTime: -10, riposteUntil: 0, rolling: false, rollTimer: 0, rollCd: 0,
+      gold: 0, dmgBonus: 1.0, kills: 0, headshots: 0, revives: 0, bossDmg: 0,
       coyoteTimer: 0, jumpBufTimer: 0, attackCd: 0, reloadCd: 0,
       grabbedBy: null, ackSeq: 0,
       input: { moveX: 0, moveZ: 0, yaw: 0, pitch: 0, jump: false, sprint: false, roll: false, block: false, interact: false }
@@ -105,6 +107,12 @@ export class GameRoom {
       }
       this.broadcastRoomState();
     }
+  }
+
+  setDifficulty(diff) {
+    if (!CONFIG.DIFFICULTIES[diff] || this.phase !== 'lobby') return;
+    this.difficulty = diff;
+    this.broadcastRoomState();
   }
 
   selectClass(socketId, cls) {
@@ -204,21 +212,26 @@ export class GameRoom {
     if (!p || this.phase !== 'playing' || p.state === 'dead') return;
     if (p.grabbedBy) return;
 
-    if (action.type === 'melee' && p.state === 'alive') this._performMelee(p, action.dir);
+    if (action.type === 'melee' && p.state === 'alive') this._performMelee(p, action.dir, !!action.heavy);
     else if (action.type === 'ranged') this._performRanged(p, action.origin, action.dir, action.clientTime, action.charge, action.spreadMult);
     else if (action.type === 'throw' && p.state === 'alive') this._performThrow(p, action.slot, action.origin, action.dir);
     else if (action.type === 'medkit' && p.state === 'alive') this._useMedkit(p);
     else if (action.type === 'interact' && p.state === 'alive') this._performInteract(p);
+    else if (action.type === 'ping') this.broadcastEvent({ kind: 'ping', sender: p.name, x: action.x, y: action.y, z: action.z, label: action.label || 'Метка' });
+    else if (action.type === 'upgrade' && p.state === 'alive') this._buyUpgrade(p, action.upgradeId);
   }
 
-  _performMelee(p, dirArr) {
+  _performMelee(p, dirArr, isHeavy = false) {
     if (p.attackCd > 0) return;
     const w = CONFIG.MELEE_WEAPONS[p.melee] || CONFIG.MELEE_WEAPONS.sword;
     const c = CONFIG.CLASSES[p.cls];
-    if (p.stamina < w.stamina) return;
+    const stamCost = isHeavy ? Math.round(w.stamina * 1.65) : w.stamina;
+    if (p.stamina < stamCost) return;
 
-    p.stamina -= w.stamina;
-    p.attackCd = w.cooldown;
+    p.stamina -= stamCost;
+    p.attackCd = isHeavy ? w.cooldown * 1.35 : w.cooldown;
+    const riposte = this.serverTime < p.riposteUntil;
+    if (riposte) p.riposteUntil = 0;
     this.director.addNoise(w.noise);
     this.broadcastEvent({ kind: 'sound', sound: 'melee', x: p.x, y: p.y, z: p.z, weapon: p.melee });
 
@@ -233,8 +246,11 @@ export class GameRoom {
       if (d > range + z.radius) continue;
       const dot = (dx * fwdX + dz * fwdZ) / (d || 1);
       if (dot < Math.cos(w.arc)) continue;
-      const dmg = calcMeleeDamage(p.melee, p.cls, CONFIG.ZOMBIES[z.type].armor, false);
-      this._damageZombie(z, dmg, p.id, { x: (dx / (d || 1)) * w.knockback, z: (dz / (d || 1)) * w.knockback });
+      const armorEff = Math.max(0, CONFIG.ZOMBIES[z.type].armor - (isHeavy ? 0.3 : 0));
+      const baseDmg = calcMeleeDamage(p.melee, p.cls, armorEff, riposte);
+      const dmg = Math.round(baseDmg * (p.dmgBonus || 1) * (isHeavy ? 1.65 : 1.0));
+      const kb = w.knockback * (isHeavy ? 1.8 : 1.0);
+      this._damageZombie(z, dmg, p.id, { x: (dx / (d || 1)) * kb, z: (dz / (d || 1)) * kb }, riposte);
     }
 
     for (const d of this.physics.doors.values()) {
@@ -249,7 +265,10 @@ export class GameRoom {
       const pos = pr.body.translation();
       if (dist2D(p.x, p.z, pos.x, pos.z) <= range + 1.0) {
         const res = this.physics.damageProp(pr.id, w.damage, { x: fwdX * 14, y: 3, z: fwdZ * 14 });
-        if (res) this.broadcastEvent({ kind: 'break', target: 'prop', ...res });
+        if (res) {
+          this.broadcastEvent({ kind: 'break', target: 'prop', ...res });
+          if (res.broken && res.kind === 'powder_barrel') this._detonateBarrel(res.x, res.y, res.z, p.id);
+        }
       }
     }
   }
@@ -304,7 +323,10 @@ export class GameRoom {
         this._damageZombie(bestZ, dmg, p.id, { x: dir.x * 4, z: dir.z * 4 }, headshot);
       } else if (wallHit && wallHit.meta.type === 'prop') {
         const res = this.physics.damageProp(wallHit.meta.id, w.damage, { x: dir.x * 10, y: 2, z: dir.z * 10 });
-        if (res) this.broadcastEvent({ kind: 'break', target: 'prop', ...res });
+        if (res) {
+          this.broadcastEvent({ kind: 'break', target: 'prop', ...res });
+          if (res.broken && res.kind === 'powder_barrel') this._detonateBarrel(res.x, res.y, res.z, p.id);
+        }
       }
     } else {
       const id = `proj_${this.nextEntityId++}`;
@@ -415,12 +437,40 @@ export class GameRoom {
     this.io.to(this.code).emit(MSG.CHAT_BROADCAST, { sender: 'СИСТЕМА', text: 'Чекпоинт достигнут! Боезапас и здоровье пополнены.' });
   }
 
+  _buyUpgrade(p, upgradeId) {
+    const up = CONFIG.UPGRADES[upgradeId];
+    if (!up || p.gold < up.cost) return;
+    p.gold -= up.cost;
+    if (upgradeId === 'blade') p.dmgBonus = +(p.dmgBonus + 0.25).toFixed(2);
+    else if (upgradeId === 'quiver') p.ammo = Math.round(CONFIG.RANGED_WEAPONS[p.ranged].ammoMax * 1.5);
+    else if (upgradeId === 'vitality') { p.maxHp += 30; p.hp = Math.min(p.maxHp, p.hp + 45); }
+    this.broadcastEvent({ kind: 'sound', sound: 'heal', x: p.x, y: p.y, z: p.z });
+    this.io.to(this.code).emit(MSG.CHAT_BROADCAST, { sender: 'КУЗНИЦА', text: `${p.name} купил: ${up.name}` });
+  }
+
+  _detonateBarrel(x, y, z, attackerId) {
+    const cfg = CONFIG.DESTRUCTIBLES.powder_barrel;
+    this.director.addNoise(90);
+    this.broadcastEvent({ kind: 'explosion', x, y, z, radius: cfg.radius });
+    for (const zmb of [...this.zombies.values()]) {
+      const d = dist2D(x, z, zmb.x, zmb.z);
+      if (d <= cfg.radius) {
+        const falloff = 1 - (d / cfg.radius) * 0.55;
+        const dx = (zmb.x - x) / (d || 1), dz = (zmb.z - z) / (d || 1);
+        zmb.burning = Math.max(zmb.burning, 4.0);
+        this._damageZombie(zmb, Math.round(cfg.damage * falloff), attackerId, { x: dx * 12, z: dz * 12 }, false);
+      }
+    }
+    const fid = `fire_${this.nextEntityId++}`;
+    this.fires.set(fid, { id: fid, x, y: 0.08, z, r: 3.4, burning: true, ttl: 6.5 });
+  }
+
   spawnZombie(type, x, y, z) {
     const cfg = CONFIG.ZOMBIES[type] || CONFIG.ZOMBIES.peasant;
     const id = `z_${this.nextEntityId++}`;
     this.physics.createCharacterBody(id, 'zombie', x, y, z, cfg.radius, cfg.height * 0.36);
     this.zombies.set(id, {
-      id, type, x, y, z, yaw: 0, hp: cfg.hp, maxHp: cfg.hp, radius: cfg.radius,
+      id, type, x, y, z, yaw: 0, hp: Math.round(cfg.hp * (CONFIG.DIFFICULTIES[this.difficulty]?.hpMult || 1)), maxHp: Math.round(cfg.hp * (CONFIG.DIFFICULTIES[this.difficulty]?.hpMult || 1)), radius: cfg.radius,
       state: 'chase', attackCd: 0, specialCd: 2.0,
       burning: 0, stunned: 0, grabbingPlayerId: null, targetId: null
     });
@@ -428,6 +478,11 @@ export class GameRoom {
 
   _damageZombie(z, dmg, attackerId, knockback = null, headshot = false) {
     z.hp -= dmg;
+    const att = attackerId ? this.players.get(attackerId) : null;
+    if (att) {
+      if (z.type === 'executioner') att.bossDmg += dmg;
+      if (headshot) att.headshots += 1;
+    }
     const mat = (z.type === 'knight' || z.type === 'executioner') ? 'metal' : 'flesh';
     const weight = z.type === 'executioner' ? 0.95 : z.type === 'knight' ? 0.7 : 0.45;
     this.broadcastEvent({ kind: 'hit', targetId: z.id, x: z.x, y: z.y + 0.6, z: z.z, dmg, headshot, material: mat, weight });
@@ -448,6 +503,7 @@ export class GameRoom {
         const gp = this.players.get(z.grabbingPlayerId);
         if (gp) gp.grabbedBy = null;
       }
+      if (att) { att.kills += 1; att.gold += (CONFIG.ZOMBIES[z.type]?.score || 10); }
       this.physics.removeBody(z.id);
       this.zombies.delete(z.id);
     }
@@ -455,9 +511,19 @@ export class GameRoom {
 
   _damagePlayer(p, dmg, knockback = null) {
     if (p.state === 'dead' || p.rolling) return;
-    let finalDmg = dmg;
+    const diffDmg = CONFIG.DIFFICULTIES[this.difficulty]?.dmgMult || 1.0;
+    let finalDmg = Math.round(dmg * diffDmg);
     if (p.blocking && p.hasShield && p.stamina > 8) {
-      finalDmg = Math.round(dmg * (1 - CONFIG.PHYSICS.BLOCK_DAMAGE_REDUCTION));
+      // Идеальное парирование (окно 220 мс с момента поднятия щита)
+      if (this.serverTime - p.blockStartTime <= 0.22) {
+        p.riposteUntil = this.serverTime + 1.4;
+        for (const z of this.zombies.values()) {
+          if (dist2D(p.x, p.z, z.x, z.z) < 3.4) z.stunned = Math.max(z.stunned, 2.2);
+        }
+        this.broadcastEvent({ kind: 'parry', playerId: p.id, x: p.x, y: p.y + 0.6, z: p.z });
+        return;
+      }
+      finalDmg = Math.round(finalDmg * (1 - CONFIG.PHYSICS.BLOCK_DAMAGE_REDUCTION));
       p.stamina = Math.max(0, p.stamina - 12);
       this.broadcastEvent({ kind: 'sound', sound: 'block', x: p.x, y: p.y, z: p.z });
     }
@@ -534,7 +600,7 @@ export class GameRoom {
     const anyActive = [...this.players.values()].some((p) => p.state === 'alive');
     if (!anyActive) {
       this.phase = 'defeat';
-      this.broadcastEvent({ kind: 'defeat', checkpoint: this.checkpointSegment });
+      this.broadcastEvent({ kind: 'defeat', checkpoint: this.checkpointSegment, stats: this._getStats() });
       this.broadcastRoomState();
       setTimeout(() => {
         if (this.phase === 'defeat') this.startGame(true);
@@ -551,7 +617,7 @@ export class GameRoom {
         );
         if (inZone) {
           this.phase = 'victory';
-          this.broadcastEvent({ kind: 'victory' });
+          this.broadcastEvent({ kind: 'victory', stats: this._getStats() });
           this.broadcastRoomState();
           return;
         }
@@ -593,6 +659,7 @@ export class GameRoom {
           if (ally.reviveProg >= 1) {
             ally.state = 'alive';
             ally.hp = CONFIG.SURVIVAL.REVIVE_HP;
+            p.revives += 1; p.gold += 25;
             ally.reviveProg = 0;
             this.broadcastEvent({ kind: 'sound', sound: 'heal', x: ally.x, y: ally.y, z: ally.z });
           }
@@ -619,7 +686,9 @@ export class GameRoom {
 
     p.yaw = p.input.yaw;
     p.pitch = p.input.pitch;
-    p.blocking = p.input.block && p.hasShield && p.stamina > 5 && !p.rolling;
+    const nextBlock = p.input.block && p.hasShield && p.stamina > 5 && !p.rolling;
+    if (nextBlock && !p.blocking) p.blockStartTime = this.serverTime;
+    p.blocking = nextBlock;
 
     if (p.blocking) {
       p.stamina = Math.max(0, p.stamina - CONFIG.PHYSICS.BLOCK_STAMINA_DRAIN * dt);
@@ -974,7 +1043,7 @@ export class GameRoom {
         hp: Math.ceil(p.hp), maxHp: p.maxHp, stam: Math.round(p.stamina),
         state: p.state, reviveProg: +p.reviveProg.toFixed(2),
         melee: p.melee, ranged: p.ranged, ammo: p.ammo, cons: p.cons,
-        ackSeq: p.ackSeq, blocking: p.blocking, rolling: p.rolling, grabbedBy: p.grabbedBy
+        ackSeq: p.ackSeq, blocking: p.blocking, rolling: p.rolling, grabbedBy: p.grabbedBy, gold: p.gold
       })),
       zombies: [...this.zombies.values()].map((z) => ({
         id: z.id, type: z.type, x: +z.x.toFixed(2), y: +z.y.toFixed(2), z: +z.z.toFixed(2),
@@ -1010,9 +1079,13 @@ export class GameRoom {
     this.io.to(this.code).emit(MSG.SNAPSHOT, snap);
   }
 
+  _getStats() {
+    return [...this.players.values()].map((p) => ({ name: p.name, cls: p.cls, kills: p.kills, headshots: p.headshots, revives: p.revives, bossDmg: p.bossDmg }));
+  }
+
   broadcastRoomState() {
     this.io.to(this.code).emit(MSG.ROOM_STATE, {
-      code: this.code, phase: this.phase, hostId: this.hostId,
+      code: this.code, phase: this.phase, hostId: this.hostId, difficulty: this.difficulty,
       players: [...this.players.values()].map((p) => ({
         id: p.id, name: p.name, cls: p.cls, ready: p.ready, isBot: p.isBot
       }))

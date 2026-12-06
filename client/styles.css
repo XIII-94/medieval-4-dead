@@ -170,3 +170,20 @@ input[type="text"] {
 .kf-item { animation: kfSlide 0.28s ease-out; }
 @keyframes kfSlide { from { opacity: 0; transform: translateX(30px); } to { opacity: 1; transform: translateX(0); } }
 .dmg-num { font-family: monospace; font-weight: bold; }
+
+.diff-row { margin-bottom: 10px; font-size: 13px; color: #d6cbb8; }
+.diff-row select { background: #101218; color: #f0e4d0; border: 1px solid #594433; border-radius: 3px; padding: 4px 8px; margin-left: 6px; }
+#world-markers { position: fixed; inset: 0; pointer-events: none; overflow: hidden; z-index: 12; }
+.w-marker {
+  position: absolute; transform: translate(-50%, -100%); font-size: 11px; font-weight: bold;
+  padding: 3px 7px; border-radius: 3px; background: rgba(12, 14, 18, 0.8);
+  border: 1px solid #e39b4b; color: #ffe6b3; white-space: nowrap; text-shadow: 0 1px 2px #000;
+}
+.w-marker.downed { border-color: #ff3b3b; color: #ff8080; background: rgba(80, 12, 12, 0.85); }
+.w-marker.ping { border-color: #4cc2ff; color: #b8e8ff; }
+#forge-panel { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; pointer-events: auto; z-index: 25; background: rgba(0,0,0,0.45); }
+.forge-box { text-align: center; }
+.forge-box h3 { color: #e39b4b; margin-bottom: 10px; font-family: 'Cinzel', Georgia, serif; }
+#stats-table { width: 100%; border-collapse: collapse; margin: 14px 0; font-size: 13px; }
+#stats-table th, #stats-table td { border-bottom: 1px solid #3a3128; padding: 6px 4px; text-align: center; }
+#stats-table th { color: #e39b4b; }

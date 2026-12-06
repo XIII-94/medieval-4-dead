@@ -12,6 +12,7 @@ export class InputManager {
     this.jumpQueued = false;
     this.weaponMode = 'melee'; // 'melee' | 'ranged' (переключение на Q)
     this.bowHeld = false;
+    this.meleeHoldStart = 0;
     this.joyVec = { x: 0, y: 0 };
     this.isTouch = 'ontouchstart' in window || navigator.maxTouchPoints > 0;
 
@@ -25,6 +26,7 @@ export class InputManager {
     document.getElementById('slot-box-ranged')?.classList.toggle('active', mode === 'ranged');
     if (this.bowHeld) {
       this.bowHeld = false;
+    this.meleeHoldStart = 0;
       this.onBowEvent?.('cancel');
     }
   }
@@ -38,12 +40,14 @@ export class InputManager {
   _releaseBowDraw() {
     if (!this.bowHeld) return;
     this.bowHeld = false;
+    this.meleeHoldStart = 0;
     this.onBowEvent?.('release');
   }
 
   _cancelBowDraw() {
     if (!this.bowHeld) return;
     this.bowHeld = false;
+    this.meleeHoldStart = 0;
     this.onBowEvent?.('cancel');
   }
 
@@ -72,6 +76,8 @@ export class InputManager {
       if (e.code === 'KeyV') this.onAction('toggle_cam');
       if (e.code === 'KeyF') this._startBowDraw();
       if (e.code === 'KeyE') this.onAction('interact');
+      if (e.code === 'KeyG') this.onAction('ping');
+      if (e.code === 'KeyB') this.onAction('toggle_forge');
       if (e.code === 'Digit1') this.onAction('throw', 1);
       if (e.code === 'Digit2') this.onAction('throw', 2);
       if (e.code === 'Digit3') this.onAction('throw', 3);
@@ -85,8 +91,9 @@ export class InputManager {
       if (!this.pointerLocked) return;
       if (e.button === 0) {
         if (this.weaponMode === 'ranged') this._startBowDraw();
-        else this.onAction('melee');
+        else this.meleeHoldStart = performance.now();
       }
+      if (e.button === 1) { e.preventDefault(); this.onAction('ping'); }
       if (e.button === 2) {
         if (this.bowHeld) {
           this._cancelBowDraw(); // ПКМ отменяет натяжение лука как в Mount & Blade
@@ -96,7 +103,14 @@ export class InputManager {
       }
     });
     window.addEventListener('mouseup', (e) => {
-      if (e.button === 0 && this.weaponMode === 'ranged') this._releaseBowDraw();
+      if (e.button === 0) {
+        if (this.weaponMode === 'ranged') this._releaseBowDraw();
+        else if (this.meleeHoldStart > 0) {
+          const held = performance.now() - this.meleeHoldStart;
+          this.meleeHoldStart = 0;
+          this.onAction('melee', held > 320 ? 'heavy' : 'light');
+        }
+      }
       if (e.button === 2) this.blockHeld = false;
     });
     window.addEventListener('contextmenu', (e) => e.preventDefault());

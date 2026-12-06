@@ -207,6 +207,8 @@ class GameClient {
     this.decorMeshes = [];
     this.drawbridgeMesh = null;
     this.safeGateMeshes = new Map();
+    this.activePings = [];
+    this.lastSnap = null;
 
     this._initEngine();
     this._initNetworkAndUI();
@@ -418,6 +420,11 @@ class GameClient {
     document.getElementById('btn-ready').onclick = () => this.net.toggleReady();
     document.getElementById('btn-start').onclick = () => this.net.startGame();
     document.getElementById('btn-restart').onclick = () => this.net.restart();
+    const dSel = document.getElementById('difficulty-select');
+    if (dSel) dSel.onchange = () => this.net.setDifficulty(dSel.value);
+    document.querySelectorAll('#forge-panel [data-up]').forEach((btn) => {
+      btn.onclick = () => this.net.sendAction({ type: 'upgrade', upgradeId: btn.dataset.up });
+    });
 
     const qSel = document.getElementById('quality-select');
     if (qSel) {
@@ -474,6 +481,8 @@ class GameClient {
       list.appendChild(li);
     }
 
+    const dSel = document.getElementById('difficulty-select');
+    if (dSel && state.difficulty) { dSel.value = state.difficulty; dSel.disabled = state.hostId !== this.net.socket.id; }
     const startBtn = document.getElementById('btn-start');
     startBtn.classList.toggle('hidden', state.hostId !== this.net.socket.id);
 
@@ -528,6 +537,24 @@ class GameClient {
         crown.castShadow = true;
         this.scene.add(crown);
         this.decorMeshes.push(crown);
+      } else if (w.id.startsWith('house_')) {
+        // Двускатная крыша + тёплое светящееся окно дома
+        const roof = new THREE.Mesh(new THREE.ConeGeometry(Math.max(w.sx, w.sz) * 0.72, 2.9, 4), this.mats.stone);
+        roof.position.set(w.x, w.y + w.sy / 2 + 1.4, w.z);
+        roof.rotation.y = Math.PI / 4;
+        const win = new THREE.Mesh(new THREE.PlaneGeometry(1.1, 1.3), new THREE.MeshBasicMaterial({ color: 0xffb347 }));
+        win.position.set(w.x + (w.x > 0 ? -w.sx / 2 - 0.04 : w.sx / 2 + 0.04), w.y + 0.4, w.z);
+        win.rotation.y = w.x > 0 ? -Math.PI / 2 : Math.PI / 2;
+        this.scene.add(roof, win);
+        this.decorMeshes.push(roof, win);
+      } else if (w.id.startsWith('cwall_')) {
+        // Каменные зубцы крепостной стены
+        for (let bx = -w.sx / 2 + 1; bx < w.sx / 2; bx += 2.2) {
+          const merlon = new THREE.Mesh(new THREE.BoxGeometry(1.1, 1.0, w.sz), this.mats.stone);
+          merlon.position.set(w.x + bx, w.y + w.sy / 2 + 0.5, w.z);
+          this.scene.add(merlon);
+          this.decorMeshes.push(merlon);
+        }
       }
     }
 
@@ -537,11 +564,13 @@ class GameClient {
       this.doorMeshes.set(d.id, doorObj);
     }
 
+    const powderMat = new THREE.MeshStandardMaterial({ color: 0xa81c1c, roughness: 0.55, metalness: 0.2 });
     for (const p of map.props) {
-      const geo = p.kind === 'barrel'
+      const isBarrel = p.kind === 'barrel' || p.kind === 'powder_barrel';
+      const geo = isBarrel
         ? new THREE.CylinderGeometry(p.sx * 0.45, p.sx * 0.48, p.sy, 10)
         : new THREE.BoxGeometry(p.sx, p.sy, p.sz);
-      const mesh = new THREE.Mesh(geo, this.mats.wood);
+      const mesh = new THREE.Mesh(geo, p.kind === 'powder_barrel' ? powderMat : this.mats.wood);
       mesh.position.set(p.x, p.y, p.z);
       mesh.castShadow = true;
       mesh.receiveShadow = true;
@@ -591,10 +620,22 @@ class GameClient {
       }
     }
 
+    const waterMat = new THREE.MeshStandardMaterial({ color: 0x0b1c2e, roughness: 0.12, metalness: 0.65 });
+    const bridgeSeg = map.segments[2];
+    if (bridgeSeg) {
+      const river = new THREE.Mesh(new THREE.PlaneGeometry(110, bridgeSeg.endZ - bridgeSeg.startZ), waterMat);
+      river.rotation.x = -Math.PI / 2;
+      river.position.set(0, -0.35, (bridgeSeg.startZ + bridgeSeg.endZ) / 2);
+      this.scene.add(river);
+      this.decorMeshes.push(river);
+    }
     if (map.evacZone) {
+      const sea = new THREE.Mesh(new THREE.PlaneGeometry(140, 60), waterMat);
+      sea.rotation.x = -Math.PI / 2;
+      sea.position.set(0, -0.15, map.evacZone.z + 24);
       const ship = createShipMesh(map.evacZone, this.mats);
-      this.scene.add(ship);
-      this.decorMeshes.push(ship);
+      this.scene.add(sea, ship);
+      this.decorMeshes.push(sea, ship);
     }
   }
 
@@ -717,6 +758,21 @@ class GameClient {
       this._showBanner(this.cameraMode === 'first' ? 'Вид от 1-го лица' : 'Вид от 3-го лица');
       return;
     }
+    if (type === 'toggle_forge') {
+      const fp = document.getElementById('forge-panel');
+      if (fp) {
+        const open = fp.classList.toggle('hidden');
+        if (!open) document.exitPointerLock?.();
+      }
+      return;
+    }
+    const dir = new THREE.Vector3();
+    this.camera.getWorldDirection(dir);
+    if (type === 'ping') {
+      const pPos = this.camera.position.clone().addScaledVector(dir, 14);
+      this.net.sendAction({ type: 'ping', x: pPos.x, y: Math.max(1.2, pPos.y), z: pPos.z, label: 'Внимание!' });
+      return;
+    }
     if (type === 'melee' || type === 'throw') {
       triggerMeleeSwing(this.playerMeshes.get(this.net.selfId));
       if (this.fpRig) {
@@ -724,17 +780,15 @@ class GameClient {
         this.fpRig.userData.swingPhase = 0.001;
       }
     }
-
-    const dir = new THREE.Vector3();
-    this.camera.getWorldDirection(dir);
     this.net.sendAction({
-      type, slot,
+      type, slot, heavy: slot === 'heavy',
       origin: [this.net.localPos.x, this.net.localPos.y + 0.6, this.net.localPos.z],
       dir: [dir.x, dir.y, dir.z]
     });
   }
 
   _onSnapshot(snap) {
+    this.lastSnap = snap;
     const me = snap.players.find((p) => p.id === this.net.selfId);
     if (me) {
       this.myRangedWeapon = me.ranged;
@@ -759,6 +813,10 @@ class GameClient {
       document.getElementById('slot-2').textContent = `Масло (${me.cons.oil_pot || 0})`;
       document.getElementById('slot-3').textContent = `Камень (${me.cons.stone || 0})`;
       document.getElementById('slot-4').textContent = `Аптечка (${me.cons.medkit || 0})`;
+      const gEl = document.getElementById('gold-display');
+      if (gEl) gEl.textContent = `🪙 ${me.gold || 0}`;
+      const fgEl = document.getElementById('forge-gold');
+      if (fgEl) fgEl.textContent = `${me.gold || 0}`;
     }
 
     const obj = document.getElementById('objective-box');
@@ -843,11 +901,31 @@ class GameClient {
       this._showBanner('ЭВАКУАЦИЯ! ДЕРЖИТЕСЬ 35 СЕКУНД!');
       this.particles.smoke(ev.x, ev.y + 1, ev.z, { count: 12, rise: 2.2 });
       this.particles.fireWisp(ev.x, ev.y + 1, ev.z, { count: 10 });
+    } else if (ev.kind === 'parry') {
+      this.audio.playParry(ev.x, ev.y, ev.z);
+      this.particles.spark(ev.x, ev.y, ev.z, { count: 22, color: 0xffe680, speed: 7, life: 0.45 });
+      if (ev.playerId === this.net.selfId) {
+        this.feel.trigger('parry');
+        this._showBanner('ПАРИРОВАНИЕ! Критический ответ!');
+      }
+    } else if (ev.kind === 'explosion') {
+      this.audio.play3D('fire', ev.x, ev.y, ev.z);
+      this.particles.fireWisp(ev.x, ev.y + 0.5, ev.z, { count: 28 });
+      this.particles.smoke(ev.x, ev.y + 0.8, ev.z, { count: 16, rise: 2.4 });
+      this.particles.spark(ev.x, ev.y + 0.5, ev.z, { count: 26, color: 0xffaa33, speed: 9, life: 0.65 });
+      this.feel.trigger('melee_heavy', { scale: 1.5 });
+    } else if (ev.kind === 'ping') {
+      this.audio.play3D('heal', ev.x, ev.y, ev.z);
+      this.activePings.push({ x: ev.x, y: ev.y, z: ev.z, text: `⚑ ${ev.sender}: ${ev.label}`, exp: performance.now() + 6000 });
     } else if (ev.kind === 'victory' || ev.kind === 'defeat') {
       document.getElementById('end-title').textContent = ev.kind === 'victory' ? 'ЭВАКУАЦИЯ УСПЕШНА!' : 'КОМАНДА ПАЛА';
       document.getElementById('end-desc').textContent = ev.kind === 'victory'
         ? 'Корабль отчалил от проклятых берегов.'
         : 'Возрождение на последнем чекпоинте через 4 секунды...';
+      const tbody = document.querySelector('#stats-table tbody');
+      if (tbody && ev.stats) {
+        tbody.innerHTML = ev.stats.map((s) => `<tr><td>${s.name}</td><td>${s.kills}</td><td>${s.headshots}</td><td>${s.revives}</td><td>${s.bossDmg}</td></tr>`).join('');
+      }
       document.getElementById('end-screen').classList.remove('hidden');
     }
   }
@@ -1169,6 +1247,49 @@ class GameClient {
     this.audio.updateListener(this.camera.position, fwd);
   }
 
+  _updateWorldMarkers() {
+    const layer = document.getElementById('world-markers');
+    if (!layer || !this.map || !this.lastSnap) return;
+    const now = performance.now();
+    this.activePings = this.activePings.filter((p) => p.exp > now);
+
+    const items = [];
+    const px = this.net.localPos.x, pz = this.net.localPos.z;
+
+    for (const p of this.lastSnap.players) {
+      if (p.id !== this.net.selfId && p.state === 'downed') {
+        items.push({ x: p.x, y: p.y + 1.4, z: p.z, text: `✚ ПОДНЯТЬ ${p.name}`, cls: 'downed' });
+      }
+    }
+    for (const inter of this.map.interactives) {
+      const live = this.lastSnap.interactives.find((i) => i.id === inter.id);
+      if (inter.kind === 'safe_room_gate' && live?.state === 'open') {
+        items.push({ x: inter.x, y: 3.0, z: inter.z, text: '🛡 SAFE ROOM [E]', cls: '' });
+      } else if (inter.kind === 'drawbridge' && live?.state === 'raised') {
+        items.push({ x: inter.leverX, y: 2.0, z: inter.leverZ, text: '⚙ РЫЧАГ МОСТА [E]', cls: '' });
+      } else if (inter.kind === 'evac_horn' && live?.state === 'idle') {
+        items.push({ x: inter.x, y: 2.2, z: inter.z, text: '⚓ ГОРН ЭВАКУАЦИИ [E]', cls: '' });
+      }
+    }
+    for (const pg of this.activePings) {
+      items.push({ x: pg.x, y: pg.y, z: pg.z, text: pg.text, cls: 'ping' });
+    }
+
+    let html = '';
+    const v = new THREE.Vector3();
+    for (const it of items) {
+      const d = Math.round(Math.hypot(it.x - px, it.z - pz));
+      if (d > 140) continue;
+      v.set(it.x, it.y, it.z).project(this.camera);
+      if (v.z > 1) continue;
+      const sx = (v.x * 0.5 + 0.5) * 100;
+      const sy = (-v.y * 0.5 + 0.5) * 100;
+      if (sx < 2 || sx > 98 || sy < 4 || sy > 94) continue;
+      html += `<div class="w-marker ${it.cls}" style="left:${sx}%;top:${sy}%">${it.text} · ${d}м</div>`;
+    }
+    layer.innerHTML = html;
+  }
+
   _updateFpsCounter(now) {
     this.fpsFrames++;
     if (now - this.fpsTime < 1000) return;
@@ -1200,6 +1321,7 @@ class GameClient {
       if (interp) this._syncSceneFromInterp(interp, visDt);
       this._updateBowAndReticle(visDt);
       this._updateCameraAndLights(visDt);
+      this._updateWorldMarkers();
     } else if (this.menuGroup) {
       // Кинематографичный облёт деревни на фоне главного меню
       this.menuOrbitAngle += rawDt * 0.14;
