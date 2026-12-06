@@ -158,7 +158,8 @@ const SHARED_MATS = {
   ragCloth: new THREE.MeshStandardMaterial({ map: _texCloth.map, normalMap: _texCloth.normalMap, normalScale: new THREE.Vector2(0.85, 0.85), roughness: 0.92, side: THREE.DoubleSide }),
   fletch: new THREE.MeshBasicMaterial({ color: 0xd8ccb8 }),
   fletchFire: new THREE.MeshBasicMaterial({ color: 0xff7722 }),
-  bone: new THREE.MeshStandardMaterial({ map: _texBone.map, normalMap: _texBone.normalMap, normalScale: new THREE.Vector2(0.8, 0.8), roughness: 0.82, metalness: 0.05 }),
+  // WHY: Приглушённый оттенок старой кости, чтобы скелет-лучник не светился белым в темноте
+  bone: new THREE.MeshStandardMaterial({ color: 0xa89a80, map: _texBone.map, normalMap: _texBone.normalMap, normalScale: new THREE.Vector2(0.85, 0.85), roughness: 0.88, metalness: 0.04 }),
   knightArmor: new THREE.MeshStandardMaterial({ map: _texChainmail.map, normalMap: _texChainmail.normalMap, normalScale: new THREE.Vector2(0.9, 0.9), roughnessMap: _texChainmail.roughnessMap, roughness: 0.3, metalness: 0.88 }),
   eyeSocket: new THREE.MeshStandardMaterial({ color: 0x100c0b, roughness: 0.95 }),
   // WHY: Мягкая тёплая вспышка попадания (0.28) читается чётко и не засвечивает весь экран под Bloom
@@ -1084,12 +1085,13 @@ export function createZombieMesh(type) {
   legR.lower.material = SHARED_MATS.boot;
   root.add(legL.root, legR.root);
 
-  const hpBg = new THREE.Mesh(new THREE.PlaneGeometry(0.85 * scale, 0.1), new THREE.MeshBasicMaterial({ color: 0x161616, side: THREE.DoubleSide }));
-  const hpFill = new THREE.Mesh(new THREE.PlaneGeometry(0.82 * scale, 0.07), new THREE.MeshBasicMaterial({ color: 0xd9362b, side: THREE.DoubleSide }));
-  hpFill.position.z = 0.005;
+  // WHY: Компактная полоска HP выше головы, чтобы в ближнем бою не перекрывать экран
+  const hpBg = new THREE.Mesh(new THREE.PlaneGeometry(0.56 * scale, 0.055), new THREE.MeshBasicMaterial({ color: 0x141414, side: THREE.DoubleSide }));
+  const hpFill = new THREE.Mesh(new THREE.PlaneGeometry(0.53 * scale, 0.036), new THREE.MeshBasicMaterial({ color: 0xd9362b, side: THREE.DoubleSide }));
+  hpFill.position.z = 0.004;
   const hpBar = new THREE.Group();
   hpBar.add(hpBg, hpFill);
-  hpBar.position.y = 1.28 * scale;
+  hpBar.position.y = 1.45 * scale;
   hpBar.visible = false;
   root.add(hpBar);
 
@@ -1407,7 +1409,13 @@ export function animateCharacter(mesh, state, dt, cameraPos = null, onStep = nul
       if (rig.hpBar.visible) {
         rig.hpFill.scale.x = Math.max(0.01, ratio);
         rig.hpFill.position.x = -(1 - ratio) * 0.41 * rig.scale;
-        if (cameraPos) rig.hpBar.lookAt(cameraPos);
+        if (cameraPos) {
+          rig.hpBar.lookAt(cameraPos);
+          // WHY: На дистанции < 2.8 м плавно уменьшаем hpBar, чтобы в упор не занимал пол-экрана
+          const dCam = mesh.position.distanceTo(cameraPos);
+          const sBar = Math.max(0.45, Math.min(1.0, dCam / 2.8));
+          rig.hpBar.scale.setScalar(sBar);
+        }
       }
     }
   } else {
@@ -1694,20 +1702,31 @@ export function createFirstPersonRig() {
   weaponHolder.add(createWeaponMesh('melee', 'sword'));
   rightHand.add(sleeveR, weaponHolder);
 
+  // WHY: Компактный средневековый щит с железной окантовкой, перекрестием и умбоном (не перекрывает левую часть обзора)
   const leftHand = new THREE.Group();
-  leftHand.position.set(-0.46, -0.38, -0.55);
+  leftHand.position.set(-0.44, -0.46, -0.58);
+  leftHand.rotation.set(0.08, 0.34, -0.06);
   const shShape = new THREE.Shape();
-  shShape.moveTo(-0.22, 0.3);
-  shShape.lineTo(0.22, 0.3);
-  shShape.lineTo(0.19, -0.08);
-  shShape.quadraticCurveTo(0, -0.34, -0.19, -0.08);
+  shShape.moveTo(-0.16, 0.22);
+  shShape.lineTo(0.16, 0.22);
+  shShape.lineTo(0.14, -0.06);
+  shShape.quadraticCurveTo(0, -0.25, -0.14, -0.06);
   shShape.closePath();
-  const shGeo = new THREE.ExtrudeGeometry(shShape, { depth: 0.05, bevelEnabled: true, bevelThickness: 0.012, bevelSize: 0.01, bevelSegments: 1 });
+  const shGeo = new THREE.ExtrudeGeometry(shShape, { depth: 0.036, bevelEnabled: true, bevelThickness: 0.01, bevelSize: 0.008, bevelSegments: 1 });
   shGeo.center();
   const shield = new THREE.Mesh(shGeo, SHARED_MATS.wood);
-  const shieldBoss = new THREE.Mesh(new THREE.SphereGeometry(0.08, 8, 8), SHARED_MATS.darkSteel);
-  shieldBoss.position.z = -0.04;
-  leftHand.add(shield, shieldBoss);
+  const rimGeo = new THREE.ExtrudeGeometry(shShape, { depth: 0.028, bevelEnabled: false });
+  rimGeo.center();
+  const shieldRim = new THREE.Mesh(rimGeo, SHARED_MATS.darkSteel);
+  shieldRim.scale.set(1.07, 1.05, 0.9);
+  shieldRim.position.z = 0.006;
+  const strapH = new THREE.Mesh(new THREE.BoxGeometry(0.31, 0.032, 0.052), SHARED_MATS.darkSteel);
+  strapH.position.y = 0.04;
+  const strapV = new THREE.Mesh(new THREE.BoxGeometry(0.032, 0.42, 0.052), SHARED_MATS.darkSteel);
+  const shieldBoss = new THREE.Mesh(new THREE.SphereGeometry(0.055, 8, 8), SHARED_MATS.steel);
+  shieldBoss.scale.set(1, 1, 0.6);
+  shieldBoss.position.set(0, 0.04, 0.028);
+  leftHand.add(shieldRim, shield, strapH, strapV, shieldBoss);
 
   const bowGroup = new THREE.Group();
   bowGroup.position.set(-0.26, -0.25, -0.56);
@@ -1981,6 +2000,29 @@ export function createDoorMesh(d, mats) {
   }
   mesh.castShadow = true;
   mesh.receiveShadow = true;
+  // WHY: Железные петлевые полосы и кольца-ручки с обеих сторон делают дверь сразу заметной в коридоре
+  const isZDoor = d.sz > d.sx;
+  const span = isZDoor ? d.sz : d.sx;
+  const thick = isZDoor ? d.sx : d.sz;
+  const strapGeo = isZDoor
+    ? new THREE.BoxGeometry(thick + 0.04, 0.09, span * 0.92)
+    : new THREE.BoxGeometry(span * 0.92, 0.09, thick + 0.04);
+  for (const sy of [-d.sy * 0.28, d.sy * 0.28]) {
+    const strap = new THREE.Mesh(strapGeo, SHARED_MATS.darkSteel);
+    strap.position.set(mesh.position.x, sy, mesh.position.z);
+    pivot.add(strap);
+  }
+  const ringGeo = new THREE.TorusGeometry(0.08, 0.018, 6, 12);
+  for (const side of [-1, 1]) {
+    const ring = new THREE.Mesh(ringGeo, SHARED_MATS.steel);
+    if (isZDoor) {
+      ring.rotation.y = Math.PI / 2;
+      ring.position.set(side * (thick * 0.5 + 0.03), -0.08, d.sz * 0.78);
+    } else {
+      ring.position.set(d.sx * 0.78, -0.08, side * (thick * 0.5 + 0.03));
+    }
+    pivot.add(ring);
+  }
   pivot.add(mesh);
   pivot.userData.mesh = mesh;
   return pivot;

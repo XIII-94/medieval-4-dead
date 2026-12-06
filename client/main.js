@@ -287,7 +287,7 @@ class GameClient {
       this.renderer.setSize(window.innerWidth, window.innerHeight);
       this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
       this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-      this.renderer.toneMappingExposure = 1.38;
+      this.renderer.toneMappingExposure = 1.62;
 
       this.scene = new THREE.Scene();
       this.scene.fog = new THREE.FogExp2(0x16202e, 0.0135);
@@ -349,7 +349,8 @@ class GameClient {
       this._initTrajectoryLine();
 
       // Освещение: полусферический + основной лунный свет + холодный rim light сзади для силуэта
-      const hemi = new THREE.HemisphereLight(0x94b6df, 0x4a3d30, 1.42);
+      // WHY: Усиленный ambient-свет компенсирует более тёмный альбедо фотореалистичных PBR-текстур
+      const hemi = new THREE.HemisphereLight(0xa8c6ea, 0x625344, 1.95);
       this.scene.add(hemi);
 
       this.moonLight = new THREE.DirectionalLight(0xb2d0f5, 2.0);
@@ -368,7 +369,7 @@ class GameClient {
 
       this.rimLight = new THREE.DirectionalLight(0x6d99cc, 0.72);
       // Личный фонарь/факел на поясе игрока, чтобы вблизи всегда читались враги, двери и оружие
-      this.playerLantern = new THREE.PointLight(0xffb266, 9.5, 18, 1.35);
+      this.playerLantern = new THREE.PointLight(0xffc482, 13.5, 24, 1.2);
       this.camera.add(this.playerLantern);
       // WHY: Визуал удерживаемой бочки в 1-м лице (внизу экрана, с лёгким покачиванием при ходьбе)
       this.heldPropPreview = new THREE.Group();
@@ -387,7 +388,7 @@ class GameClient {
       this.scene.add(this.rimLight, this.rimLight.target);
 
       for (let i = 0; i < CONFIG.GRAPHICS.MAX_ACTIVE_TORCH_LIGHTS; i++) {
-        const l = new THREE.PointLight(0xff8a32, 14, 10, 2.0);
+        const l = new THREE.PointLight(0xff923d, 18, 14, 1.65);
         l.position.set(0, -100, 0);
         this.scene.add(l);
         this.torchLights.push(l);
@@ -1903,12 +1904,12 @@ class GameClient {
 
     if (ev.targetType === 'zombie' && ev.targetId) {
       const zMesh = this.zombieMeshes.get(ev.targetId);
-      if (zMesh) {
-        const rig = zMesh.userData?.rig;
-        parent = (boneName && rig?.[boneName]) || rig?.torso || zMesh;
-      }
+      if (!zMesh) return; // WHY: Не вешаем стрелу в воздухе, если зомби уже убит и удалён
+      const rig = zMesh.userData?.rig;
+      parent = (boneName && rig?.[boneName]) || rig?.torso || zMesh;
     } else if (ev.targetType === 'prop' && ev.targetId) {
       parent = this.propMeshes.get(ev.targetId) || null;
+      if (!parent) return; // WHY: Не вешаем стрелу в воздухе, если prop уже разрушен
     }
     if (!parent) parent = this.scene;
 
