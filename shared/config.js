@@ -36,7 +36,7 @@ export const CONFIG = {
     sv_jumpvelocity: 268,
     sv_maxvelocity: 3500,
     unitToMeter: 1 / 60,
-    stepHeight: 0.25
+    stepHeight: 0.3
   },
   MAP: {
     SEGMENT_LENGTH: 110,
@@ -184,9 +184,9 @@ export const CONFIG = {
   },
   DESTRUCTIBLES: {
     door: { hp: 120, stages: [120, 75, 30] },
-    barrel: { hp: 35, mass: 18, explosive: false },
+    barrel: { hp: 35, mass: 25, explosive: false },
     powder_barrel: { hp: 25, mass: 20, explosive: true, radius: 6.5, damage: 165 },
-    crate: { hp: 45, mass: 24 },
+    crate: { hp: 45, mass: 35 },
     fence: { hp: 55, mass: 0 }
   },
   GRAPHICS: {

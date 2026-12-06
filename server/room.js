@@ -286,7 +286,11 @@ export class GameRoom {
         const res = this.physics.damageProp(pr.id, w.damage, { x: fwdX * 14, y: 3, z: fwdZ * 14 });
         if (res) {
           this.broadcastEvent({ kind: 'break', target: 'prop', ...res });
-          if (res.broken && res.kind === 'powder_barrel') this._detonateBarrel(res.x, res.y, res.z, p.id);
+          if (res.broken) {
+            this.physics.impulsePropsInRadius(res.x, res.z, 3.0, 40, pr.id);
+            this.broadcastEvent({ kind: 'prop_break', id: pr.id, propKind: res.kind, x: res.x, y: res.y, z: res.z });
+            if (res.kind === 'powder_barrel') this._detonateBarrel(res.x, res.y, res.z, p.id);
+          }
         }
       }
     }
@@ -894,6 +898,8 @@ export class GameRoom {
     p.z = resolved.z;
     p.onGround = resolved.onGround;
     if (p.onGround && p.vel.y < 0) p.vel.y = 0;
+    // B.4: идущий игрок (> 1 м/с) толкает ближайшие динамические бочки и ящики
+    this.physics.pushNearbyProps(p.x, p.z, p.vel.x, p.vel.z);
   }
 
   _updateBotAI(bot) {
@@ -946,8 +952,15 @@ export class GameRoom {
 
     if (z.burning > 0) {
       z.burning -= dt;
-      this._damageZombie(z, CONFIG.SURVIVAL.FIRE_DPS * dt, null);
-      if (z.hp <= 0) return;
+      // WHY: Тикаем урон от огня раз в 0.5 с целым числом (8), убирая 60 Гц спам дробей 0.26666666666666666
+      z.fireTickAccum = (z.fireTickAccum || 0) + dt;
+      if (z.fireTickAccum >= 0.5) {
+        z.fireTickAccum -= 0.5;
+        this._damageZombie(z, Math.round(CONFIG.SURVIVAL.FIRE_DPS * 0.5), null);
+        if (z.hp <= 0) return;
+      }
+    } else {
+      z.fireTickAccum = 0;
     }
     if (z.stunned > 0) {
       z.stunned -= dt;
@@ -1182,7 +1195,6 @@ export class GameRoom {
         for (const z of this.zombies.values()) {
           if (dist2D(f.x, f.z, z.x, z.z) <= f.r) {
             z.burning = Math.max(z.burning, 2.0);
-            this._damageZombie(z, CONFIG.SURVIVAL.FIRE_DPS * dt, null);
           }
         }
       }

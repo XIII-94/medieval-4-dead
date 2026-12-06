@@ -65,6 +65,8 @@ const LOD_DIST = {
 const _tmpLookAt = new THREE.Vector3();
 const _tmpHitPt = new THREE.Vector3();
 const _tmpHitNorm = new THREE.Vector3();
+const _tmpQPrev = new THREE.Quaternion();
+const _tmpQNext = new THREE.Quaternion();
 
 const SHADOW_BOUNDS = {
   ULTRA:  { d: 34, far: 110 },
@@ -238,6 +240,7 @@ class GameClient {
     this.playerMeshes = new Map();
     this.zombieMeshes = new Map();
     this._dyingMeshes = new Map();
+    this._splinters = [];
     this._lastExplosion = { x: 0, z: 0, t: 0 };
     this.doorMeshes = new Map();
     this.propMeshes = new Map();
@@ -583,6 +586,8 @@ class GameClient {
     this.zombieMeshes.clear();
     for (const d of this._dyingMeshes.values()) this.scene.remove(d.mesh);
     this._dyingMeshes.clear();
+    for (const sp of this._splinters) { this.scene.remove(sp.mesh); sp.mesh.geometry.dispose(); }
+    this._splinters = [];
 
     const floorGeo = new THREE.PlaneGeometry(80, map.totalLength + 40, 12, 48);
     this._paintVertexDirt(floorGeo, { isFloor: true });
@@ -639,20 +644,32 @@ class GameClient {
 
       for (const w of group) {
         if (w.mat === 'tree') {
-          const crown = new THREE.Mesh(new THREE.ConeGeometry(2.5, 4.8, 7), this.mats.foliage);
-          crown.position.set(w.x, w.sy + 1.1, w.z);
-          crown.castShadow = true;
-          this.scene.add(crown);
-          this.decorMeshes.push(crown);
+          // WHY: 3-ярусная крона ели вместо одного конуса придаёт лесу естественный силуэт
+          const tGrp = new THREE.Group();
+          const c1 = new THREE.Mesh(new THREE.ConeGeometry(2.6, 2.8, 8), this.mats.foliage);
+          c1.position.set(w.x, w.sy - 0.6, w.z);
+          const c2 = new THREE.Mesh(new THREE.ConeGeometry(2.05, 2.5, 8), this.mats.foliage);
+          c2.position.set(w.x, w.sy + 0.9, w.z); c2.rotation.y = 0.4;
+          const c3 = new THREE.Mesh(new THREE.ConeGeometry(1.35, 2.2, 8), this.mats.foliage);
+          c3.position.set(w.x, w.sy + 2.3, w.z); c3.rotation.y = 0.8;
+          c1.castShadow = c2.castShadow = c3.castShadow = true;
+          tGrp.add(c1, c2, c3);
+          this.scene.add(tGrp);
+          this.decorMeshes.push(tGrp);
         } else if (w.id.startsWith('house_')) {
           const roof = new THREE.Mesh(new THREE.ConeGeometry(Math.max(w.sx, w.sz) * 0.72, 2.9, 4), this.mats.roof);
           roof.position.set(w.x, w.y + w.sy / 2 + 1.4, w.z);
           roof.rotation.y = Math.PI / 4;
-          const win = new THREE.Mesh(new THREE.PlaneGeometry(1.1, 1.3), new THREE.MeshBasicMaterial({ color: 0xffb347 }));
-          win.position.set(w.x + (w.x > 0 ? -w.sx / 2 - 0.04 : w.sx / 2 + 0.04), w.y + 0.4, w.z);
-          win.rotation.y = w.x > 0 ? -Math.PI / 2 : Math.PI / 2;
-          this.scene.add(roof, win);
-          this.decorMeshes.push(roof, win);
+          const winGrp = new THREE.Group();
+          const winX = w.x + (w.x > 0 ? -w.sx / 2 - 0.04 : w.sx / 2 + 0.04);
+          winGrp.position.set(winX, w.y + 0.4, w.z);
+          winGrp.rotation.y = w.x > 0 ? -Math.PI / 2 : Math.PI / 2;
+          const pane = new THREE.Mesh(new THREE.PlaneGeometry(1.05, 1.25), new THREE.MeshBasicMaterial({ color: 0xe89b3c }));
+          const barV = new THREE.Mesh(new THREE.BoxGeometry(0.08, 1.3, 0.06), this.mats.wood);
+          const barH = new THREE.Mesh(new THREE.BoxGeometry(1.1, 0.08, 0.06), this.mats.wood);
+          winGrp.add(pane, barV, barH);
+          this.scene.add(roof, winGrp);
+          this.decorMeshes.push(roof, winGrp);
         } else if (w.id.startsWith('cwall_')) {
           // WHY: Все зубцы одной крепостной стены собираем в единый InstancedMesh вместо отдельного Mesh на каждый зубец
           const bxList = [];
@@ -1293,6 +1310,37 @@ class GameClient {
       } else {
         this.particles.spark(ev.x, ev.y, ev.z, { count: 22, color: 0xffe680, speed: 7, life: 0.45 });
       }
+    } else if (ev.kind === 'prop_break') {
+      this.audio.play3D('break', ev.x, ev.y, ev.z);
+      this.particles.spark(ev.x, ev.y + 0.3, ev.z, { count: 30, color: 0x9c6e44, speed: 6.5, life: 0.55 });
+      if (ev.propKind === 'powder_barrel') {
+        this.particles.spark(ev.x, ev.y + 0.4, ev.z, { count: 15, color: 0xff8822, speed: 8.0, life: 0.6 });
+        this.feel.trigger('melee_heavy', { scale: 1.3 });
+      } else {
+        this.feel.trigger('door_hit');
+      }
+      const pm = this.propMeshes.get(ev.id);
+      if (pm) { this.scene.remove(pm); this.propMeshes.delete(ev.id); }
+      // WHY: Физические щепки (бюджет <= 10 живых мешей, живут 1.5 с, очищаются через dt в _loop)
+      for (let si = 0; si < 4; si++) {
+        if (this._splinters.length >= 10) {
+          const old = this._splinters.shift();
+          this.scene.remove(old.mesh);
+          old.mesh.geometry.dispose();
+        }
+        const spMesh = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.05, 0.06), this.mats.wood);
+        spMesh.position.set(ev.x, ev.y + 0.3, ev.z);
+        this.scene.add(spMesh);
+        this._splinters.push({
+          mesh: spMesh,
+          vx: (Math.random() - 0.5) * 7,
+          vy: 2.5 + Math.random() * 3.5,
+          vz: (Math.random() - 0.5) * 7,
+          rx: (Math.random() - 0.5) * 10,
+          rz: (Math.random() - 0.5) * 10,
+          age: 0
+        });
+      }
     } else if (ev.kind === 'explosion') {
       this._lastExplosion.x = ev.x; this._lastExplosion.z = ev.z; this._lastExplosion.t = performance.now();
       this.audio.play3D('fire', ev.x, ev.y, ev.z);
@@ -1685,8 +1733,18 @@ class GameClient {
       if (!pm) continue;
       pm.visible = pr.alive;
       if (pr.alive) {
-        pm.position.set(pr.x, pr.y, pr.z);
-        pm.quaternion.set(pr.qx, pr.qy, pr.qz, pr.qw);
+        const pPrev = prev.props?.find((q) => q.id === pr.id && q.alive) || pr;
+        // WHY: B.2: быстрые props (> 5 м/с -> > 0.25 м за 50 мс) снапятся без лага, остальные плавно slerp/lerp
+        const stepDist = Math.hypot(pr.x - pPrev.x, pr.y - pPrev.y, pr.z - pPrev.z);
+        if (stepDist > 0.25) {
+          pm.position.set(pr.x, pr.y, pr.z);
+          pm.quaternion.set(pr.qx, pr.qy, pr.qz, pr.qw);
+        } else {
+          pm.position.set(lerp(pPrev.x, pr.x), lerp(pPrev.y, pr.y), lerp(pPrev.z, pr.z));
+          _tmpQPrev.set(pPrev.qx, pPrev.qy, pPrev.qz, pPrev.qw);
+          _tmpQNext.set(pr.qx, pr.qy, pr.qz, pr.qw);
+          pm.quaternion.slerpQuaternions(_tmpQPrev, _tmpQNext, alpha);
+        }
       }
     }
 
@@ -1937,6 +1995,21 @@ class GameClient {
     }
 
     this.corpses.update(visDt);
+    for (let si = this._splinters.length - 1; si >= 0; si--) {
+      const sp = this._splinters[si];
+      sp.age += visDt;
+      sp.vy -= 14 * visDt;
+      sp.mesh.position.x += sp.vx * visDt;
+      sp.mesh.position.y = Math.max(0.05, sp.mesh.position.y + sp.vy * visDt);
+      sp.mesh.position.z += sp.vz * visDt;
+      sp.mesh.rotation.x += sp.rx * visDt;
+      sp.mesh.rotation.z += sp.rz * visDt;
+      if (sp.age >= 1.5) {
+        this.scene.remove(sp.mesh);
+        sp.mesh.geometry.dispose();
+        this._splinters.splice(si, 1);
+      }
+    }
     this.bloodPool.update(visDt);
     this.particles.update(visDt, this.camera.quaternion);
 

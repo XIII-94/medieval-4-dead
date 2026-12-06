@@ -2,24 +2,99 @@ import * as THREE from 'three';
 import { DecalGeometry } from 'three/addons/geometries/DecalGeometry.js';
 import { CONFIG } from '/shared/config.js';
 
+// WHY: Процедурные 128x128 micro-текстуры (albedo + bump) убирают «пластиковый» вид low-poly персонажей за 0 доп. draw calls
+function _makeSurfaceMaps(rgb, mode = 'noise', contrast = 28) {
+  if (typeof document === 'undefined') return { map: null, bumpMap: null };
+  const s = 128;
+  const c = document.createElement('canvas'); c.width = c.height = s;
+  const ctx = c.getContext('2d');
+  const b = document.createElement('canvas'); b.width = b.height = s;
+  const bctx = b.getContext('2d');
+  ctx.fillStyle = `rgb(${rgb[0]},${rgb[1]},${rgb[2]})`;
+  ctx.fillRect(0, 0, s, s);
+  bctx.fillStyle = 'rgb(128,128,128)';
+  bctx.fillRect(0, 0, s, s);
+
+  if (mode === 'metal') {
+    for (let i = 0; i < 220; i++) {
+      const y = Math.random() * s;
+      const d = (Math.random() - 0.5) * contrast;
+      ctx.strokeStyle = `rgba(${Math.min(255, Math.max(0, rgb[0] + d))},${Math.min(255, Math.max(0, rgb[1] + d))},${Math.min(255, Math.max(0, rgb[2] + d))},0.35)`;
+      ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(s, y + (Math.random() - 0.5) * 6); ctx.stroke();
+      const bv = Math.min(255, Math.max(0, 128 + d * 2));
+      bctx.strokeStyle = `rgba(${bv},${bv},${bv},0.4)`;
+      bctx.beginPath(); bctx.moveTo(0, y); bctx.lineTo(s, y + (Math.random() - 0.5) * 6); bctx.stroke();
+    }
+  } else if (mode === 'wood') {
+    for (let i = 0; i < 90; i++) {
+      const x = Math.random() * s;
+      const d = (Math.random() - 0.5) * contrast;
+      ctx.strokeStyle = `rgba(${Math.min(255, Math.max(0, rgb[0] + d))},${Math.min(255, Math.max(0, rgb[1] + d))},${Math.min(255, Math.max(0, rgb[2] + d))},0.45)`;
+      ctx.lineWidth = 1 + Math.random() * 2;
+      ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x + (Math.random() - 0.5) * 8, s); ctx.stroke();
+      const bv = Math.min(255, Math.max(0, 128 + d * 1.8));
+      bctx.strokeStyle = `rgba(${bv},${bv},${bv},0.45)`;
+      bctx.beginPath(); bctx.moveTo(x, 0); bctx.lineTo(x + (Math.random() - 0.5) * 8, s); bctx.stroke();
+    }
+  } else if (mode === 'cloth') {
+    for (let y = 0; y < s; y += 4) {
+      for (let x = 0; x < s; x += 4) {
+        const d = (((x + y) % 8 === 0) ? 10 : -10) + (Math.random() - 0.5) * contrast;
+        ctx.fillStyle = `rgb(${Math.min(255, Math.max(0, rgb[0] + d))},${Math.min(255, Math.max(0, rgb[1] + d))},${Math.min(255, Math.max(0, rgb[2] + d))})`;
+        ctx.fillRect(x, y, 4, 4);
+        const bv = Math.min(255, Math.max(0, 128 + d * 2));
+        bctx.fillStyle = `rgb(${bv},${bv},${bv})`;
+        bctx.fillRect(x, y, 4, 4);
+      }
+    }
+  } else {
+    // Organic skin/bone/leather mottled grime
+    for (let i = 0; i < 420; i++) {
+      const x = Math.random() * s, y = Math.random() * s, r = 2 + Math.random() * 7;
+      const d = (Math.random() - 0.5) * contrast;
+      ctx.fillStyle = `rgba(${Math.min(255, Math.max(0, rgb[0] + d))},${Math.min(255, Math.max(0, rgb[1] + d))},${Math.min(255, Math.max(0, rgb[2] + d))},0.45)`;
+      ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill();
+      const bv = Math.min(255, Math.max(0, 128 + d * 2.2));
+      bctx.fillStyle = `rgba(${bv},${bv},${bv},0.45)`;
+      bctx.beginPath(); bctx.arc(x, y, r, 0, Math.PI * 2); bctx.fill();
+    }
+  }
+  const map = new THREE.CanvasTexture(c);
+  map.wrapS = map.wrapT = THREE.RepeatWrapping;
+  map.colorSpace = THREE.SRGBColorSpace;
+  const bumpMap = new THREE.CanvasTexture(b);
+  bumpMap.wrapS = bumpMap.wrapT = THREE.RepeatWrapping;
+  return { map, bumpMap };
+}
+
+const _texMetal = _makeSurfaceMaps([185, 195, 208], 'metal', 34);
+const _texDarkMetal = _makeSurfaceMaps([76, 84, 96], 'metal', 32);
+const _texWood = _makeSurfaceMaps([96, 62, 36], 'wood', 30);
+const _texLeather = _makeSurfaceMaps([72, 48, 32], 'noise', 26);
+const _texCloth = _makeSurfaceMaps([64, 58, 48], 'cloth', 22);
+const _texSkin = _makeSurfaceMaps([205, 174, 148], 'noise', 20);
+const _texZombieBump = _makeSurfaceMaps([115, 122, 102], 'noise', 38).bumpMap;
+const _texBone = _makeSurfaceMaps([214, 206, 188], 'noise', 26);
+
 // WHY: Кешируем процедурные материалы оружия/элементов, чтобы не плодить лишние shader programs на каждого зомби
 const SHARED_MATS = {
-  steel: new THREE.MeshStandardMaterial({ color: 0xc2cbd6, metalness: 0.84, roughness: 0.24 }),
-  darkSteel: new THREE.MeshStandardMaterial({ color: 0x4b535e, metalness: 0.82, roughness: 0.36 }),
-  wood: new THREE.MeshStandardMaterial({ color: 0x5c3c22, roughness: 0.86, metalness: 0.04 }),
-  gold: new THREE.MeshStandardMaterial({ color: 0xc99a3b, metalness: 0.78, roughness: 0.28 }),
-  leather: new THREE.MeshStandardMaterial({ color: 0x452f20, roughness: 0.88 }),
-  boot: new THREE.MeshStandardMaterial({ color: 0x261d17, roughness: 0.92 }),
-  skin: new THREE.MeshStandardMaterial({ color: 0xd9b89c, roughness: 0.82 }),
-  crimson: new THREE.MeshStandardMaterial({ color: 0x8a1c1c, roughness: 0.78 }),
-  hoodDark: new THREE.MeshStandardMaterial({ color: 0x201918, roughness: 0.94 }),
-  ragCloth: new THREE.MeshStandardMaterial({ color: 0x3a362e, roughness: 0.94, side: THREE.DoubleSide }),
-  fletch: new THREE.MeshBasicMaterial({ color: 0xe8e0d0 }),
+  steel: new THREE.MeshStandardMaterial({ map: _texMetal.map, bumpMap: _texMetal.bumpMap, bumpScale: 0.015, metalness: 0.86, roughness: 0.24 }),
+  darkSteel: new THREE.MeshStandardMaterial({ map: _texDarkMetal.map, bumpMap: _texDarkMetal.bumpMap, bumpScale: 0.02, metalness: 0.82, roughness: 0.36 }),
+  wood: new THREE.MeshStandardMaterial({ map: _texWood.map, bumpMap: _texWood.bumpMap, bumpScale: 0.025, roughness: 0.86, metalness: 0.04 }),
+  gold: new THREE.MeshStandardMaterial({ color: 0xc99a3b, bumpMap: _texMetal.bumpMap, bumpScale: 0.012, metalness: 0.8, roughness: 0.26 }),
+  leather: new THREE.MeshStandardMaterial({ map: _texLeather.map, bumpMap: _texLeather.bumpMap, bumpScale: 0.025, roughness: 0.88 }),
+  boot: new THREE.MeshStandardMaterial({ color: 0x261d17, bumpMap: _texLeather.bumpMap, bumpScale: 0.02, roughness: 0.92 }),
+  skin: new THREE.MeshStandardMaterial({ map: _texSkin.map, bumpMap: _texSkin.bumpMap, bumpScale: 0.012, roughness: 0.8 }),
+  crimson: new THREE.MeshStandardMaterial({ color: 0x7c1a1a, bumpMap: _texCloth.bumpMap, bumpScale: 0.022, roughness: 0.8 }),
+  hoodDark: new THREE.MeshStandardMaterial({ color: 0x231c1a, bumpMap: _texCloth.bumpMap, bumpScale: 0.025, roughness: 0.94 }),
+  ragCloth: new THREE.MeshStandardMaterial({ map: _texCloth.map, bumpMap: _texCloth.bumpMap, bumpScale: 0.03, roughness: 0.94, side: THREE.DoubleSide }),
+  fletch: new THREE.MeshBasicMaterial({ color: 0xd8ccb8 }),
   fletchFire: new THREE.MeshBasicMaterial({ color: 0xff7722 }),
-  bone: new THREE.MeshStandardMaterial({ color: 0xd8d2c2, roughness: 0.86, metalness: 0.05 }),
-  knightArmor: new THREE.MeshStandardMaterial({ color: 0x555d68, roughness: 0.34, metalness: 0.82 }),
-  // WHY: Единый flash-материал позволяет подсвечивать конкретного зомби на 60 мс без клонирования материалов на 60+ мобов
-  hitFlash: new THREE.MeshStandardMaterial({ color: 0xffffff, emissive: 0xffffff, emissiveIntensity: 0.55, roughness: 0.4 }),
+  bone: new THREE.MeshStandardMaterial({ map: _texBone.map, bumpMap: _texBone.bumpMap, bumpScale: 0.025, roughness: 0.84, metalness: 0.05 }),
+  knightArmor: new THREE.MeshStandardMaterial({ map: _texDarkMetal.map, bumpMap: _texDarkMetal.bumpMap, bumpScale: 0.024, roughness: 0.32, metalness: 0.84 }),
+  eyeSocket: new THREE.MeshStandardMaterial({ color: 0x100c0b, roughness: 0.95 }),
+  // WHY: Мягкая тёплая вспышка попадания (0.28) читается чётко и не засвечивает весь экран под Bloom
+  hitFlash: new THREE.MeshStandardMaterial({ color: 0xffe4d0, emissive: 0xff9966, emissiveIntensity: 0.28, roughness: 0.5 }),
   // WHY: Единый материал кровяных декалей для игроков и Палача исключает утечку материалов при пересоздании пятен
   bloodDecal: new THREE.MeshStandardMaterial({
     color: 0x5a0808, transparent: true, opacity: 0.85,
@@ -72,7 +147,7 @@ const SKIN_PALETTE = [
   { h: 0.23, s: 0.16, l: 0.36 },
   { h: 0.25, s: 0.12, l: 0.29 }
 ].map(({ h, s, l }) => {
-  const m = new THREE.MeshStandardMaterial({ roughness: 0.9, metalness: 0.05 });
+  const m = new THREE.MeshStandardMaterial({ bumpMap: _texZombieBump, bumpScale: 0.03, roughness: 0.88, metalness: 0.06 });
   m.color.setHSL(h, s, l);
   return m;
 });
@@ -119,10 +194,10 @@ function tatterCloth(geo, amount = 0.03) {
   return geo;
 }
 
-// WHY: Сегментированная конечность upper -> joint (сфера-шарнир) -> lower даёт естественный сгиб в локте/колене (+6 tris)
-function makeLimb(upperLen, lowerLen, thick, mat, taper = 0.85) {
+// WHY: Сегментированная конечность upper -> joint -> lower (9 граней) + опциональный сапог на стопе для реалистичного силуэта
+function makeLimb(upperLen, lowerLen, thick, mat, taper = 0.85, addBoot = false) {
   const root = new THREE.Group();
-  const upper = new THREE.Mesh(new THREE.CylinderGeometry(thick * taper, thick, upperLen, 6), mat);
+  const upper = new THREE.Mesh(new THREE.CylinderGeometry(thick * taper, thick, upperLen, 9), mat);
   upper.position.y = -upperLen * 0.5;
   upper.castShadow = true;
   upper.userData.length = upperLen;
@@ -130,14 +205,21 @@ function makeLimb(upperLen, lowerLen, thick, mat, taper = 0.85) {
 
   const joint = new THREE.Group();
   joint.position.y = -upperLen;
-  const pivot = new THREE.Mesh(new THREE.SphereGeometry(thick * 0.95, 6, 4), mat);
+  const pivot = new THREE.Mesh(new THREE.SphereGeometry(thick * 0.96, 8, 6), mat);
   joint.add(pivot);
 
-  const lower = new THREE.Mesh(new THREE.CylinderGeometry(thick * 0.75, thick * taper, lowerLen, 6), mat);
+  const lower = new THREE.Mesh(new THREE.CylinderGeometry(thick * 0.76, thick * taper, lowerLen, 9), mat);
   lower.position.y = -lowerLen * 0.5;
   lower.castShadow = true;
   lower.userData.length = lowerLen;
   joint.add(lower);
+
+  if (addBoot) {
+    const foot = new THREE.Mesh(new THREE.BoxGeometry(thick * 1.45, thick * 0.95, thick * 2.65), SHARED_MATS.boot);
+    foot.position.set(0, -lowerLen + thick * 0.35, -thick * 0.55);
+    foot.castShadow = true;
+    joint.add(foot);
+  }
 
   root.add(joint);
   return { root, upper, joint, lower };
@@ -217,15 +299,25 @@ export function createAxeMesh(mats = SHARED_MATS) {
   const g = new THREE.Group();
   const metal = mats?.steel || SHARED_MATS.steel;
   const wood = mats?.wood || SHARED_MATS.wood;
-  const handle = new THREE.Mesh(new THREE.CylinderGeometry(0.025, 0.025, 0.95, 6), wood);
-  const headBase = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.12, 0.06), SHARED_MATS.darkSteel);
-  headBase.position.y = 0.42;
-  const blade = new THREE.Mesh(new THREE.BoxGeometry(0.04, 0.28, 0.02), metal);
-  blade.position.set(-0.1, 0.42, 0);
-  blade.rotation.z = -0.15;
-  const counterweight = new THREE.Mesh(new THREE.BoxGeometry(0.04, 0.04, 0.06), SHARED_MATS.darkSteel);
-  counterweight.position.set(0.08, 0.42, 0);
-  g.add(handle, headBase, blade, counterweight);
+  const handle = new THREE.Mesh(new THREE.CylinderGeometry(0.022, 0.028, 0.96, 8), wood);
+  const gripWrap = new THREE.Mesh(new THREE.CylinderGeometry(0.029, 0.03, 0.24, 8), SHARED_MATS.leather);
+  gripWrap.position.y = -0.26;
+  const socket = new THREE.Mesh(new THREE.CylinderGeometry(0.038, 0.034, 0.14, 8), SHARED_MATS.darkSteel);
+  socket.position.y = 0.41;
+  // WHY: Бородатое лезвие развёрнуто вдоль -Z (вперёд по направлению удара), а не вбок
+  const bShape = new THREE.Shape();
+  bShape.moveTo(0, -0.06);
+  bShape.quadraticCurveTo(0.18, -0.18, 0.24, -0.02);
+  bShape.quadraticCurveTo(0.22, 0.16, 0, 0.09);
+  bShape.closePath();
+  const bGeo = new THREE.ExtrudeGeometry(bShape, { depth: 0.022, bevelEnabled: true, bevelThickness: 0.008, bevelSize: 0.006, bevelSegments: 1 });
+  bGeo.center();
+  const blade = new THREE.Mesh(bGeo, metal);
+  blade.position.set(0, 0.41, -0.12);
+  blade.rotation.y = Math.PI / 2;
+  const poll = new THREE.Mesh(new THREE.BoxGeometry(0.045, 0.075, 0.065), SHARED_MATS.darkSteel);
+  poll.position.set(0, 0.41, 0.055);
+  g.add(handle, gripWrap, socket, blade, poll);
   g.traverse((o) => { if (o.isMesh) o.castShadow = true; });
   return g;
 }
@@ -459,7 +551,7 @@ function makeSculptedTorso(scale, mat, isSkeleton = false) {
     new THREE.Vector2(0.2 * scale, 0.68 * scale),
     new THREE.Vector2(0.01, 0.7 * scale)
   ];
-  const geo = new THREE.LatheGeometry(pts, 7);
+  const geo = new THREE.LatheGeometry(pts, 12);
   geo.scale(1.05, 1.0, 0.68);
   const mesh = new THREE.Mesh(geo, mat);
   mesh.castShadow = true;
@@ -510,10 +602,13 @@ export function createPlayerMesh(cls) {
 
   const head = new THREE.Group();
   head.position.set(0, 0.71, 0);
-  const skull = new THREE.Mesh(new THREE.DodecahedronGeometry(0.18, 0), SHARED_MATS.skin);
-  skull.position.y = 0.16;
+  const neck = new THREE.Mesh(new THREE.CylinderGeometry(0.075, 0.09, 0.1, 8), SHARED_MATS.skin);
+  neck.position.y = 0.03;
+  const skull = new THREE.Mesh(new THREE.SphereGeometry(0.165, 10, 8), SHARED_MATS.skin);
+  skull.scale.set(0.92, 1.12, 0.96);
+  skull.position.y = 0.18;
   skull.castShadow = true;
-  head.add(skull);
+  head.add(neck, skull);
 
   let helmet = null;
   if (cls === 'archer') {
@@ -568,10 +663,10 @@ export function createPlayerMesh(cls) {
   torso.add(armL.root);
 
   // Сегментированные ноги (Пакет 2.1)
-  const legL = makeLimb(0.36, 0.36, 0.09, SHARED_MATS.leather);
+  const legL = makeLimb(0.36, 0.36, 0.09, SHARED_MATS.leather, 0.85, true);
   legL.root.position.set(-0.15, 0.06, 0);
   legL.lower.material = SHARED_MATS.boot;
-  const legR = makeLimb(0.36, 0.36, 0.09, SHARED_MATS.leather);
+  const legR = makeLimb(0.36, 0.36, 0.09, SHARED_MATS.leather, 0.85, true);
   legR.root.position.set(0.15, 0.06, 0);
   legR.lower.material = SHARED_MATS.boot;
   root.add(legL.root, legR.root);
@@ -798,19 +893,29 @@ export function createZombieMesh(type) {
 
   const head = new THREE.Group();
   head.position.set(0, 0.7 * scale, 0);
-  const skull = new THREE.Mesh(new THREE.DodecahedronGeometry(0.18 * scale, 0), skinMat);
-  skull.position.y = 0.16 * scale;
+  const neck = new THREE.Mesh(new THREE.CylinderGeometry(0.072 * scale, 0.088 * scale, 0.1 * scale, 8), skinMat);
+  neck.position.y = 0.03 * scale;
+  const skull = new THREE.Mesh(new THREE.SphereGeometry(0.162 * scale, 10, 8), skinMat);
+  skull.scale.set(0.92, 1.12, 0.96);
+  skull.position.y = 0.18 * scale;
   skull.castShadow = true;
-  head.add(skull);
+  const jaw = new THREE.Mesh(new THREE.BoxGeometry(0.16 * scale, 0.09 * scale, 0.14 * scale), skinMat);
+  jaw.position.set(0, 0.09 * scale, -0.04 * scale);
+  head.add(neck, skull, jaw);
 
-  // Пакет 1.1: Emissive-глаза SphereGeometry(0.032, 6, 4) — сохраняем в rig.eyeMat и rig.eyes
+  // Пакет 1.1: Впалые тёмные глазницы + острые светящиеся зрачки (убираем вид «шариков для пинг-понга»)
+  const sockGeo = new THREE.SphereGeometry(0.038 * scale, 7, 5);
+  const sockL = new THREE.Mesh(sockGeo, SHARED_MATS.eyeSocket);
+  const sockR = new THREE.Mesh(sockGeo, SHARED_MATS.eyeSocket);
+  sockL.position.set(-0.058 * scale, 0.2 * scale, -0.138 * scale);
+  sockR.position.set(0.058 * scale, 0.2 * scale, -0.138 * scale);
   const eyeMat = getZombieEyeMat(type);
-  const eyeGeo = new THREE.SphereGeometry(0.032 * scale, 6, 4);
+  const eyeGeo = new THREE.SphereGeometry(0.02 * scale, 6, 4);
   const eyeL = new THREE.Mesh(eyeGeo, eyeMat);
   const eyeR = new THREE.Mesh(eyeGeo, eyeMat);
-  eyeL.position.set(-0.065 * scale, 0.19 * scale, -0.165 * scale);
-  eyeR.position.set(0.065 * scale, 0.19 * scale, -0.165 * scale);
-  head.add(eyeL, eyeR);
+  eyeL.position.set(-0.058 * scale, 0.2 * scale, -0.162 * scale);
+  eyeR.position.set(0.058 * scale, 0.2 * scale, -0.162 * scale);
+  head.add(sockL, sockR, eyeL, eyeR);
 
   // Шлем / капюшон (для части крестьян — случайный шлем 30%)
   let helmet = null;
@@ -888,10 +993,10 @@ export function createZombieMesh(type) {
 
   // Пакет 2.1: Сегментированные ноги зомби
   const legThick = (isSkeleton ? 0.048 : 0.088) * scale;
-  const legL = makeLimb(0.36 * scale, 0.36 * scale, legThick, SHARED_MATS.hoodDark);
+  const legL = makeLimb(0.36 * scale, 0.36 * scale, legThick, SHARED_MATS.hoodDark, 0.85, !isSkeleton);
   legL.root.position.set(-0.15 * scale, 0.06 * scale, 0);
   legL.lower.material = SHARED_MATS.boot;
-  const legR = makeLimb(0.36 * scale, 0.36 * scale, legThick, SHARED_MATS.hoodDark);
+  const legR = makeLimb(0.36 * scale, 0.36 * scale, legThick, SHARED_MATS.hoodDark, 0.85, !isSkeleton);
   legR.root.position.set(0.15 * scale, 0.06 * scale, 0);
   legR.lower.material = SHARED_MATS.boot;
   root.add(legL.root, legR.root);
@@ -1519,7 +1624,7 @@ export function createFirstPersonRig() {
     new THREE.Vector3(0.04, 0.0, 0.08),
     new THREE.Vector3(0, -0.33, 0.02)
   ]);
-  const bowString = new THREE.Line(strGeo, new THREE.LineBasicMaterial({ color: 0xd8cbb8 }));
+  const bowString = new THREE.Line(strGeo, new THREE.LineBasicMaterial({ color: 0x9c8d78 }));
 
   const nockedArrow = new THREE.Group();
   const aShaft = new THREE.Mesh(new THREE.CylinderGeometry(0.009, 0.009, 0.72, 5), SHARED_MATS.wood);
@@ -1648,28 +1753,29 @@ export function updateFirstPersonRig(fpRig, opts, dt) {
     if (u.swingTrail) {
       const ts = u.swingTrail.userData.trailState;
       if (u.swingActive && !opts.blocking) {
+        // WHY: Храним точки FP-шлейфа в локальной системе fpRig, чтобы движение камеры не растягивало треугольник на пол-экрана
         u.weaponHolder.updateWorldMatrix(true, false);
-        const tipLen = u.currentWeapon === 'spear' ? 1.85 : u.currentWeapon === 'axe' ? 1.1 : 0.95;
-        _tmpV1.set(0, 0.08, 0);
+        const tipLen = u.currentWeapon === 'spear' ? 1.55 : u.currentWeapon === 'axe' ? 0.65 : 0.85;
+        _tmpV1.set(0, 0.14, 0);
         _tmpV2.set(0, tipLen, 0);
-        u.weaponHolder.localToWorld(_tmpV1);
-        u.weaponHolder.localToWorld(_tmpV2);
+        u.weaponHolder.localToWorld(_tmpV1); fpRig.worldToLocal(_tmpV1);
+        u.weaponHolder.localToWorld(_tmpV2); fpRig.worldToLocal(_tmpV2);
         if (!ts.initialized) {
           ts.baseA.copy(_tmpV1); ts.baseB.copy(_tmpV2); ts.tipA.copy(_tmpV1); ts.tipB.copy(_tmpV2); ts.initialized = true;
         } else {
           ts.baseA.copy(ts.tipA); ts.baseB.copy(ts.tipB); ts.tipA.copy(_tmpV1); ts.tipB.copy(_tmpV2);
         }
         const pa = u.swingTrail.geometry.attributes.position;
-        _tmpV3.copy(ts.baseA); fpRig.worldToLocal(_tmpV3); pa.setXYZ(0, _tmpV3.x, _tmpV3.y, _tmpV3.z);
-        _tmpV3.copy(ts.baseB); fpRig.worldToLocal(_tmpV3); pa.setXYZ(1, _tmpV3.x, _tmpV3.y, _tmpV3.z);
-        _tmpV3.copy(ts.tipA);  fpRig.worldToLocal(_tmpV3); pa.setXYZ(2, _tmpV3.x, _tmpV3.y, _tmpV3.z);
-        _tmpV3.copy(ts.tipB);  fpRig.worldToLocal(_tmpV3); pa.setXYZ(3, _tmpV3.x, _tmpV3.y, _tmpV3.z);
+        pa.setXYZ(0, ts.baseA.x, ts.baseA.y, ts.baseA.z);
+        pa.setXYZ(1, ts.baseB.x, ts.baseB.y, ts.baseB.z);
+        pa.setXYZ(2, ts.tipA.x,  ts.tipA.y,  ts.tipA.z);
+        pa.setXYZ(3, ts.tipB.x,  ts.tipB.y,  ts.tipB.z);
         pa.needsUpdate = true;
         u.swingTrail.visible = true;
-        u.swingTrail.material.opacity = 0.72;
+        u.swingTrail.material.opacity = 0.42;
         ts.active = true;
       } else if (ts.active) {
-        u.swingTrail.material.opacity *= Math.exp(-dt * 14);
+        u.swingTrail.material.opacity *= Math.exp(-dt * 18);
         if (u.swingTrail.material.opacity < 0.02) {
           u.swingTrail.material.opacity = 0;
           u.swingTrail.visible = false;
