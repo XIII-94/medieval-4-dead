@@ -2,96 +2,164 @@ import * as THREE from 'three';
 import { DecalGeometry } from 'three/addons/geometries/DecalGeometry.js';
 import { CONFIG } from '/shared/config.js';
 
-// WHY: Процедурные 128x128 micro-текстуры (albedo + bump) убирают «пластиковый» вид low-poly персонажей за 0 доп. draw calls
-function _makeSurfaceMaps(rgb, mode = 'noise', contrast = 28) {
-  if (typeof document === 'undefined') return { map: null, bumpMap: null };
-  const s = 128;
+// WHY: 256x256 процедурные PBR-карты (albedo + Sobel normalMap + roughnessMap) для персонажей и зомби: кольчуга, кожа, ткань, гниющая плоть, кость
+function _makeSurfaceMaps(rgb, mode = 'noise', contrast = 28, roughBase = 0.8) {
+  if (typeof document === 'undefined') return { map: null, normalMap: null, roughnessMap: null };
+  const s = 256;
   const c = document.createElement('canvas'); c.width = c.height = s;
   const ctx = c.getContext('2d');
-  const b = document.createElement('canvas'); b.width = b.height = s;
-  const bctx = b.getContext('2d');
+  const rC = document.createElement('canvas'); rC.width = rC.height = s;
+  const rCtx = rC.getContext('2d');
+  const hData = new Float32Array(s * s);
+  hData.fill(0.5);
+
+  const cl = (v) => Math.max(0, Math.min(255, Math.round(v)));
+  const bR = cl(roughBase * 255);
   ctx.fillStyle = `rgb(${rgb[0]},${rgb[1]},${rgb[2]})`;
   ctx.fillRect(0, 0, s, s);
-  bctx.fillStyle = 'rgb(128,128,128)';
-  bctx.fillRect(0, 0, s, s);
+  rCtx.fillStyle = `rgb(${bR},${bR},${bR})`;
+  rCtx.fillRect(0, 0, s, s);
 
-  if (mode === 'metal') {
-    for (let i = 0; i < 220; i++) {
+  if (mode === 'chainmail') {
+    // Кольчужные кольца + царапины кованого железа
+    for (let y = 0; y < s; y += 12) {
+      const off = ((y / 12) % 2 === 0) ? 0 : 6;
+      for (let x = -6; x < s + 6; x += 12) {
+        const d = (Math.random() - 0.5) * contrast;
+        ctx.strokeStyle = `rgb(${cl(rgb[0] + d + 18)},${cl(rgb[1] + d + 18)},${cl(rgb[2] + d + 20)})`;
+        ctx.lineWidth = 2.4;
+        ctx.beginPath(); ctx.arc(x + off, y, 5, 0, Math.PI * 2); ctx.stroke();
+        const rv = cl(bR - 35 + d);
+        rCtx.strokeStyle = `rgb(${rv},${rv},${rv})`;
+        rCtx.lineWidth = 2.2;
+        rCtx.beginPath(); rCtx.arc(x + off, y, 5, 0, Math.PI * 2); rCtx.stroke();
+        const cx = ((x + off) % s + s) % s, cy = (y % s + s) % s;
+        hData[cy * s + cx] = 0.25;
+        hData[cy * s + ((cx + 4) % s)] = 0.85;
+      }
+    }
+  } else if (mode === 'metal') {
+    for (let i = 0; i < 420; i++) {
       const y = Math.random() * s;
       const d = (Math.random() - 0.5) * contrast;
-      ctx.strokeStyle = `rgba(${Math.min(255, Math.max(0, rgb[0] + d))},${Math.min(255, Math.max(0, rgb[1] + d))},${Math.min(255, Math.max(0, rgb[2] + d))},0.35)`;
-      ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(s, y + (Math.random() - 0.5) * 6); ctx.stroke();
-      const bv = Math.min(255, Math.max(0, 128 + d * 2));
-      bctx.strokeStyle = `rgba(${bv},${bv},${bv},0.4)`;
-      bctx.beginPath(); bctx.moveTo(0, y); bctx.lineTo(s, y + (Math.random() - 0.5) * 6); bctx.stroke();
+      ctx.strokeStyle = `rgba(${cl(rgb[0] + d)},${cl(rgb[1] + d)},${cl(rgb[2] + d)},0.38)`;
+      ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(s, y + (Math.random() - 0.5) * 8); ctx.stroke();
+      const rv = cl(bR - d * 1.2);
+      rCtx.strokeStyle = `rgba(${rv},${rv},${rv},0.4)`;
+      rCtx.beginPath(); rCtx.moveTo(0, y); rCtx.lineTo(s, y + (Math.random() - 0.5) * 8); rCtx.stroke();
+      const yi = Math.floor(y) % s;
+      for (let x = 0; x < s; x += 4) hData[yi * s + x] = Math.max(0, Math.min(1, 0.5 + d / 140));
     }
   } else if (mode === 'wood') {
-    for (let i = 0; i < 90; i++) {
+    for (let i = 0; i < 180; i++) {
       const x = Math.random() * s;
       const d = (Math.random() - 0.5) * contrast;
-      ctx.strokeStyle = `rgba(${Math.min(255, Math.max(0, rgb[0] + d))},${Math.min(255, Math.max(0, rgb[1] + d))},${Math.min(255, Math.max(0, rgb[2] + d))},0.45)`;
-      ctx.lineWidth = 1 + Math.random() * 2;
-      ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x + (Math.random() - 0.5) * 8, s); ctx.stroke();
-      const bv = Math.min(255, Math.max(0, 128 + d * 1.8));
-      bctx.strokeStyle = `rgba(${bv},${bv},${bv},0.45)`;
-      bctx.beginPath(); bctx.moveTo(x, 0); bctx.lineTo(x + (Math.random() - 0.5) * 8, s); bctx.stroke();
+      ctx.strokeStyle = `rgba(${cl(rgb[0] + d)},${cl(rgb[1] + d * 0.85)},${cl(rgb[2] + d * 0.65)},0.45)`;
+      ctx.lineWidth = 1 + Math.random() * 2.2;
+      ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x + (Math.random() - 0.5) * 10, s); ctx.stroke();
+      const xi = Math.floor(x) % s;
+      for (let y = 0; y < s; y += 3) hData[y * s + xi] = Math.max(0, Math.min(1, 0.5 + d / 120));
     }
   } else if (mode === 'cloth') {
     for (let y = 0; y < s; y += 4) {
       for (let x = 0; x < s; x += 4) {
-        const d = (((x + y) % 8 === 0) ? 10 : -10) + (Math.random() - 0.5) * contrast;
-        ctx.fillStyle = `rgb(${Math.min(255, Math.max(0, rgb[0] + d))},${Math.min(255, Math.max(0, rgb[1] + d))},${Math.min(255, Math.max(0, rgb[2] + d))})`;
+        const weave = ((x + y) % 8 === 0) ? 12 : -12;
+        const d = weave + (Math.random() - 0.5) * contrast;
+        ctx.fillStyle = `rgb(${cl(rgb[0] + d)},${cl(rgb[1] + d)},${cl(rgb[2] + d)})`;
         ctx.fillRect(x, y, 4, 4);
-        const bv = Math.min(255, Math.max(0, 128 + d * 2));
-        bctx.fillStyle = `rgb(${bv},${bv},${bv})`;
-        bctx.fillRect(x, y, 4, 4);
+        hData[y * s + x] = 0.5 + weave / 60;
       }
     }
-  } else {
-    // Organic skin/bone/leather mottled grime
-    for (let i = 0; i < 420; i++) {
-      const x = Math.random() * s, y = Math.random() * s, r = 2 + Math.random() * 7;
+  } else if (mode === 'zombie') {
+    // Пятнистая гниющая кожа с синяками, венами и влажными участками
+    for (let i = 0; i < 650; i++) {
+      const x = Math.random() * s, y = Math.random() * s, rad = 3 + Math.random() * 14;
       const d = (Math.random() - 0.5) * contrast;
-      ctx.fillStyle = `rgba(${Math.min(255, Math.max(0, rgb[0] + d))},${Math.min(255, Math.max(0, rgb[1] + d))},${Math.min(255, Math.max(0, rgb[2] + d))},0.45)`;
-      ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill();
-      const bv = Math.min(255, Math.max(0, 128 + d * 2.2));
-      bctx.fillStyle = `rgba(${bv},${bv},${bv},0.45)`;
-      bctx.beginPath(); bctx.arc(x, y, r, 0, Math.PI * 2); bctx.fill();
+      const bruise = i % 9 === 0 ? -24 : 0;
+      ctx.fillStyle = `rgba(${cl(rgb[0] + d + bruise * 0.4)},${cl(rgb[1] + d + bruise)},${cl(rgb[2] + d - bruise * 0.3)},0.38)`;
+      ctx.beginPath(); ctx.arc(x, y, rad, 0, Math.PI * 2); ctx.fill();
+      const rv = cl(bR - d * 1.4);
+      rCtx.fillStyle = `rgba(${rv},${rv},${rv},0.4)`;
+      rCtx.beginPath(); rCtx.arc(x, y, rad, 0, Math.PI * 2); rCtx.fill();
+      const xi = Math.floor(x) % s, yi = Math.floor(y) % s;
+      hData[yi * s + xi] = Math.max(0, Math.min(1, 0.5 + d / 110));
+    }
+    // Тонкие тёмные вены и царапины
+    for (let i = 0; i < 28; i++) {
+      let vx = Math.random() * s, vy = Math.random() * s;
+      ctx.strokeStyle = 'rgba(42, 22, 26, 0.5)';
+      ctx.lineWidth = 1.3;
+      ctx.beginPath(); ctx.moveTo(vx, vy);
+      for (let k = 0; k < 5; k++) { vx += (Math.random() - 0.5) * 24; vy += (Math.random() - 0.5) * 24; ctx.lineTo(vx, vy); }
+      ctx.stroke();
+    }
+  } else {
+    // Кожа/кость с мягкой органической фактурой
+    for (let i = 0; i < 680; i++) {
+      const x = Math.random() * s, y = Math.random() * s, rad = 2 + Math.random() * 10;
+      const d = (Math.random() - 0.5) * contrast;
+      ctx.fillStyle = `rgba(${cl(rgb[0] + d)},${cl(rgb[1] + d)},${cl(rgb[2] + d)},0.4)`;
+      ctx.beginPath(); ctx.arc(x, y, rad, 0, Math.PI * 2); ctx.fill();
+      const xi = Math.floor(x) % s, yi = Math.floor(y) % s;
+      hData[yi * s + xi] = Math.max(0, Math.min(1, 0.5 + d / 120));
     }
   }
+
+  // Sobel -> Tangent-space Normal Map
+  const nC = document.createElement('canvas'); nC.width = nC.height = s;
+  const nCtx = nC.getContext('2d');
+  const nImg = nCtx.createImageData(s, s);
+  for (let y = 0; y < s; y++) {
+    const ym = (y - 1 + s) % s, yp = (y + 1) % s;
+    for (let x = 0; x < s; x++) {
+      const xm = (x - 1 + s) % s, xp = (x + 1) % s;
+      const dx = (hData[y * s + xp] - hData[y * s + xm]) * 2.4;
+      const dy = (hData[yp * s + x] - hData[ym * s + x]) * 2.4;
+      const len = Math.hypot(dx, dy, 1.0);
+      const idx = (y * s + x) * 4;
+      nImg.data[idx] = Math.round(((-dx / len) * 0.5 + 0.5) * 255);
+      nImg.data[idx + 1] = Math.round(((-dy / len) * 0.5 + 0.5) * 255);
+      nImg.data[idx + 2] = Math.round(((1.0 / len) * 0.5 + 0.5) * 255);
+      nImg.data[idx + 3] = 255;
+    }
+  }
+  nCtx.putImageData(nImg, 0, 0);
+
   const map = new THREE.CanvasTexture(c);
   map.wrapS = map.wrapT = THREE.RepeatWrapping;
   map.colorSpace = THREE.SRGBColorSpace;
-  const bumpMap = new THREE.CanvasTexture(b);
-  bumpMap.wrapS = bumpMap.wrapT = THREE.RepeatWrapping;
-  return { map, bumpMap };
+  const normalMap = new THREE.CanvasTexture(nC);
+  normalMap.wrapS = normalMap.wrapT = THREE.RepeatWrapping;
+  const roughnessMap = new THREE.CanvasTexture(rC);
+  roughnessMap.wrapS = roughnessMap.wrapT = THREE.RepeatWrapping;
+  return { map, normalMap, roughnessMap };
 }
 
-const _texMetal = _makeSurfaceMaps([185, 195, 208], 'metal', 34);
-const _texDarkMetal = _makeSurfaceMaps([76, 84, 96], 'metal', 32);
-const _texWood = _makeSurfaceMaps([96, 62, 36], 'wood', 30);
-const _texLeather = _makeSurfaceMaps([72, 48, 32], 'noise', 26);
-const _texCloth = _makeSurfaceMaps([64, 58, 48], 'cloth', 22);
-const _texSkin = _makeSurfaceMaps([205, 174, 148], 'noise', 20);
-const _texZombieBump = _makeSurfaceMaps([115, 122, 102], 'noise', 38).bumpMap;
-const _texBone = _makeSurfaceMaps([214, 206, 188], 'noise', 26);
+const _texMetal = _makeSurfaceMaps([188, 198, 212], 'metal', 36, 0.24);
+const _texChainmail = _makeSurfaceMaps([82, 90, 102], 'chainmail', 32, 0.34);
+const _texWood = _makeSurfaceMaps([98, 64, 38], 'wood', 32, 0.84);
+const _texLeather = _makeSurfaceMaps([72, 48, 32], 'noise', 28, 0.82);
+const _texCloth = _makeSurfaceMaps([64, 58, 48], 'cloth', 24, 0.92);
+const _texSkin = _makeSurfaceMaps([205, 174, 148], 'noise', 20, 0.78);
+const _texZombie = _makeSurfaceMaps([115, 122, 102], 'zombie', 42, 0.82);
+const _texBone = _makeSurfaceMaps([214, 206, 188], 'noise', 28, 0.84);
 
 // WHY: Кешируем процедурные материалы оружия/элементов, чтобы не плодить лишние shader programs на каждого зомби
 const SHARED_MATS = {
-  steel: new THREE.MeshStandardMaterial({ map: _texMetal.map, bumpMap: _texMetal.bumpMap, bumpScale: 0.015, metalness: 0.86, roughness: 0.24 }),
-  darkSteel: new THREE.MeshStandardMaterial({ map: _texDarkMetal.map, bumpMap: _texDarkMetal.bumpMap, bumpScale: 0.02, metalness: 0.82, roughness: 0.36 }),
-  wood: new THREE.MeshStandardMaterial({ map: _texWood.map, bumpMap: _texWood.bumpMap, bumpScale: 0.025, roughness: 0.86, metalness: 0.04 }),
-  gold: new THREE.MeshStandardMaterial({ color: 0xc99a3b, bumpMap: _texMetal.bumpMap, bumpScale: 0.012, metalness: 0.8, roughness: 0.26 }),
-  leather: new THREE.MeshStandardMaterial({ map: _texLeather.map, bumpMap: _texLeather.bumpMap, bumpScale: 0.025, roughness: 0.88 }),
-  boot: new THREE.MeshStandardMaterial({ color: 0x261d17, bumpMap: _texLeather.bumpMap, bumpScale: 0.02, roughness: 0.92 }),
-  skin: new THREE.MeshStandardMaterial({ map: _texSkin.map, bumpMap: _texSkin.bumpMap, bumpScale: 0.012, roughness: 0.8 }),
-  crimson: new THREE.MeshStandardMaterial({ color: 0x7c1a1a, bumpMap: _texCloth.bumpMap, bumpScale: 0.022, roughness: 0.8 }),
-  hoodDark: new THREE.MeshStandardMaterial({ color: 0x231c1a, bumpMap: _texCloth.bumpMap, bumpScale: 0.025, roughness: 0.94 }),
-  ragCloth: new THREE.MeshStandardMaterial({ map: _texCloth.map, bumpMap: _texCloth.bumpMap, bumpScale: 0.03, roughness: 0.94, side: THREE.DoubleSide }),
+  steel: new THREE.MeshStandardMaterial({ map: _texMetal.map, normalMap: _texMetal.normalMap, normalScale: new THREE.Vector2(0.7, 0.7), roughnessMap: _texMetal.roughnessMap, metalness: 0.88, roughness: 0.24 }),
+  darkSteel: new THREE.MeshStandardMaterial({ map: _texChainmail.map, normalMap: _texChainmail.normalMap, normalScale: new THREE.Vector2(0.85, 0.85), roughnessMap: _texChainmail.roughnessMap, metalness: 0.84, roughness: 0.34 }),
+  wood: new THREE.MeshStandardMaterial({ map: _texWood.map, normalMap: _texWood.normalMap, normalScale: new THREE.Vector2(0.8, 0.8), roughnessMap: _texWood.roughnessMap, roughness: 0.84, metalness: 0.04 }),
+  gold: new THREE.MeshStandardMaterial({ color: 0xc99a3b, normalMap: _texMetal.normalMap, normalScale: new THREE.Vector2(0.5, 0.5), metalness: 0.86, roughness: 0.24 }),
+  leather: new THREE.MeshStandardMaterial({ map: _texLeather.map, normalMap: _texLeather.normalMap, normalScale: new THREE.Vector2(0.7, 0.7), roughnessMap: _texLeather.roughnessMap, roughness: 0.84 }),
+  boot: new THREE.MeshStandardMaterial({ color: 0x261d17, normalMap: _texLeather.normalMap, normalScale: new THREE.Vector2(0.65, 0.65), roughness: 0.88 }),
+  skin: new THREE.MeshStandardMaterial({ map: _texSkin.map, normalMap: _texSkin.normalMap, normalScale: new THREE.Vector2(0.45, 0.45), roughness: 0.78 }),
+  crimson: new THREE.MeshStandardMaterial({ color: 0x7c1a1a, normalMap: _texCloth.normalMap, normalScale: new THREE.Vector2(0.75, 0.75), roughness: 0.82 }),
+  hoodDark: new THREE.MeshStandardMaterial({ color: 0x231c1a, normalMap: _texCloth.normalMap, normalScale: new THREE.Vector2(0.8, 0.8), roughness: 0.92 }),
+  ragCloth: new THREE.MeshStandardMaterial({ map: _texCloth.map, normalMap: _texCloth.normalMap, normalScale: new THREE.Vector2(0.85, 0.85), roughness: 0.92, side: THREE.DoubleSide }),
   fletch: new THREE.MeshBasicMaterial({ color: 0xd8ccb8 }),
   fletchFire: new THREE.MeshBasicMaterial({ color: 0xff7722 }),
-  bone: new THREE.MeshStandardMaterial({ map: _texBone.map, bumpMap: _texBone.bumpMap, bumpScale: 0.025, roughness: 0.84, metalness: 0.05 }),
-  knightArmor: new THREE.MeshStandardMaterial({ map: _texDarkMetal.map, bumpMap: _texDarkMetal.bumpMap, bumpScale: 0.024, roughness: 0.32, metalness: 0.84 }),
+  bone: new THREE.MeshStandardMaterial({ map: _texBone.map, normalMap: _texBone.normalMap, normalScale: new THREE.Vector2(0.8, 0.8), roughness: 0.82, metalness: 0.05 }),
+  knightArmor: new THREE.MeshStandardMaterial({ map: _texChainmail.map, normalMap: _texChainmail.normalMap, normalScale: new THREE.Vector2(0.9, 0.9), roughnessMap: _texChainmail.roughnessMap, roughness: 0.3, metalness: 0.88 }),
   eyeSocket: new THREE.MeshStandardMaterial({ color: 0x100c0b, roughness: 0.95 }),
   // WHY: Мягкая тёплая вспышка попадания (0.28) читается чётко и не засвечивает весь экран под Bloom
   hitFlash: new THREE.MeshStandardMaterial({ color: 0xffe4d0, emissive: 0xff9966, emissiveIntensity: 0.28, roughness: 0.5 }),
@@ -147,7 +215,7 @@ const SKIN_PALETTE = [
   { h: 0.23, s: 0.16, l: 0.36 },
   { h: 0.25, s: 0.12, l: 0.29 }
 ].map(({ h, s, l }) => {
-  const m = new THREE.MeshStandardMaterial({ bumpMap: _texZombieBump, bumpScale: 0.03, roughness: 0.88, metalness: 0.06 });
+  const m = new THREE.MeshStandardMaterial({ map: _texZombie.map, normalMap: _texZombie.normalMap, normalScale: new THREE.Vector2(0.85, 0.85), roughnessMap: _texZombie.roughnessMap, roughness: 0.84, metalness: 0.06 });
   m.color.setHSL(h, s, l);
   return m;
 });

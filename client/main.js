@@ -7,7 +7,7 @@ import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 import RAPIER from '@dimforge/rapier3d-compat';
 import { CONFIG } from '/shared/config.js';
 import { AudioSystem } from './audio.js';
-import { createMaterialLibrary, createMossTexture, createCobwebTexture } from './textures.js';
+import { createMaterialLibrary, createMossTexture, createCobwebTexture, createNightEnvMap } from './textures.js';
 import {
   createPlayerMesh,
   updatePlayerWeapon,
@@ -302,7 +302,10 @@ class GameClient {
       this.camera.add(this.fpRig);
       this.scene.add(this.camera);
 
-      this.mats = createMaterialLibrary();
+      const maxAniso = this.renderer.capabilities?.getMaxAnisotropy?.() || 8;
+      this.mats = createMaterialLibrary(maxAniso);
+      // WHY: Ночная PMREM env-карта даёт реальные лунные и факельные блики на броне, оружии и воде
+      this.scene.environment = createNightEnvMap(this.renderer);
       this.bloodPool = new BloodDecalPool(this.scene);
       this.particles = new ParticleSystem(this.scene, (bx, bz) => this.bloodPool.spawn(bx, bz));
       this.input = new InputManager(this.canvas, (type, slot) => this._onLocalAction(type, slot), (ev) => this._onBowEvent(ev));
@@ -340,7 +343,7 @@ class GameClient {
       this.heldPropPreview = new THREE.Group();
       this.heldPropPreview.position.set(0, -0.46, -0.82);
       this.heldPropPreview.visible = false;
-      const hpWood = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.26, 0.48, 10), this.mats.wood);
+      const hpWood = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.26, 0.48, 10), this.mats.barrel);
       const hpPowder = new THREE.Mesh(
         new THREE.CylinderGeometry(0.24, 0.26, 0.48, 10),
         new THREE.MeshStandardMaterial({ color: 0xa81c1c, roughness: 0.55, metalness: 0.2 })
@@ -887,7 +890,7 @@ class GameClient {
     emitInst(tableMats, new THREE.BoxGeometry(1, 1, 1), this.mats.wood);
     emitInst(boulderMats, new THREE.DodecahedronGeometry(0.65, 0), this.mats.roof);
     emitInst(chainMats, new THREE.CylinderGeometry(0.5, 0.5, 1, 5), this.mats.metal);
-    emitInst(bannerMats, new THREE.BoxGeometry(0.75, 1.55, 0.08), new THREE.MeshStandardMaterial({ color: 0x7c1a1a, roughness: 0.85 }));
+    emitInst(bannerMats, new THREE.BoxGeometry(0.75, 1.55, 0.08), this.mats.banner);
   }
 
   // WHY: L1/L3.4: двери, физические props, лут в safe rooms/branches (medkit, gold), факелы и наковальня кузницы
@@ -922,7 +925,7 @@ class GameClient {
         const geo = isBarrel
           ? new THREE.CylinderGeometry(p.sx * 0.45, p.sx * 0.48, p.sy, 10)
           : new THREE.BoxGeometry(p.sx, p.sy, p.sz);
-        mesh = new THREE.Mesh(geo, p.kind === 'powder_barrel' ? powderMat : this.mats.wood);
+        mesh = new THREE.Mesh(geo, p.kind === 'powder_barrel' ? powderMat : isBarrel ? this.mats.barrel : this.mats.wood);
       }
       mesh.position.set(p.x, p.y, p.z);
       mesh.castShadow = true;
@@ -1012,7 +1015,7 @@ class GameClient {
       this.decorMeshes.push(lever);
     }
 
-    const waterMat = new THREE.MeshStandardMaterial({ color: 0x0b1c2e, roughness: 0.12, metalness: 0.65 });
+    const waterMat = new THREE.MeshStandardMaterial({ color: 0x0d2238, normalMap: this.mats.waterNormal, normalScale: new THREE.Vector2(0.75, 0.75), roughness: 0.14, metalness: 0.72 });
     if (map.bridgeInfo) {
       // Мост идёт вдоль X, значит река течёт перпендикулярно — вдоль Z
       const river = new THREE.Mesh(new THREE.PlaneGeometry(map.bridgeInfo.w, 90), waterMat);
@@ -1048,7 +1051,7 @@ class GameClient {
       this.decorMeshes.push(horn);
     }
     if (map.evacZone) {
-      const waterMat = new THREE.MeshStandardMaterial({ color: 0x0b1c2e, roughness: 0.12, metalness: 0.65 });
+      const waterMat = new THREE.MeshStandardMaterial({ color: 0x0d2238, normalMap: this.mats.waterNormal, normalScale: new THREE.Vector2(0.75, 0.75), roughness: 0.14, metalness: 0.72 });
       const sea = new THREE.Mesh(new THREE.PlaneGeometry(90, 48), waterMat);
       sea.rotation.x = -Math.PI / 2;
       sea.position.set(map.evacZone.x, -0.15, map.evacZone.z + 20);
@@ -2706,6 +2709,7 @@ class GameClient {
     this.skybox.material.uniforms.uTime.value = elapsed;
     this.postPass.uniforms.uTime.value = elapsed;
     if (this.scene?.fog?.color) this.scene.fog.color.lerp(this._targetFogColor, Math.min(1, rawDt * 1.5));
+    if (this.mats?.waterNormal) { this.mats.waterNormal.offset.y = (elapsed * 0.08) % 1; this.mats.waterNormal.offset.x = Math.sin(elapsed * 0.2) * 0.04; }
     for (let wi = 0; wi < this._waterMeshes.length; wi++) {
       this._waterMeshes[wi].position.y = (wi === 0 ? -0.35 : -0.15) + Math.sin(elapsed * 1.4 + wi) * 0.04;
     }
