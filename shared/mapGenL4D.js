@@ -461,3 +461,81 @@ export function generateMapL4D(seed) {
 
   return map;
 }
+
+// WHY: Режим «Арена (Волны)» — просторный средневековый зал 36x36 м с 4 жаровнями, лутом и 4 спавн-нишами
+export function generateArenaMap(seed) {
+  const rng = createRNG(seed);
+  const COLS = 20, ROWS = 20, CELL = 2.0, OX = -20.0, OZ = 0.0, WH = 5.5;
+  const tiles = new Uint8Array(COLS * ROWS);
+  const idx = (c, r) => r * COLS + c;
+  for (let r = 1; r < ROWS - 1; r++) {
+    for (let c = 1; c < COLS - 1; c++) tiles[idx(c, r)] = 1;
+  }
+  // 4 внутренних каменных столба для тактического укрытия
+  for (const [pc, pr] of [[5, 5], [14, 5], [5, 14], [14, 14]]) tiles[idx(pc, pr)] = 0;
+
+  let idc = 1;
+  const nid = (p) => `${p}_${idc++}`;
+  const hall = {
+    id: 'arena_hall', type: 'evac', biome: 'castle_port', segment: 3,
+    c1: 1, r1: 1, c2: 18, r2: 18, w: 18, h: 18, cells: [], doors: [],
+    centerX: 0, centerZ: 20,
+    bounds: { x1: -18, x2: 18, z1: 2, z2: 38, w: 36, h: 36 }
+  };
+
+  const walls = [];
+  for (let r = 0; r < ROWS; r++) {
+    let rs = -1;
+    for (let c = 0; c <= COLS; c++) {
+      const isW = c < COLS && tiles[idx(c, r)] === 0;
+      if (isW && rs === -1) rs = c;
+      else if (!isW && rs !== -1) {
+        const len = c - rs;
+        walls.push({
+          id: nid('w'), x: OX + (rs + len * 0.5) * CELL, y: WH * 0.5, z: OZ + (r + 0.5) * CELL,
+          sx: len * CELL, sy: WH, sz: CELL, mat: 'stone', biome: 'castle_port'
+        });
+        rs = -1;
+      }
+    }
+  }
+
+  const props = [];
+  // 4 подвесные жаровни + пороховые бочки + аптечки
+  for (const [bx, bz] of [[-8, 12], [8, 12], [-8, 28], [8, 28]]) {
+    props.push({ id: nid('brazier'), kind: 'brazier', x: bx, y: WH - 1.2, z: bz, sx: 1.1, sy: 0.7, sz: 1.1, hp: 15, segment: 3, roomId: 'arena_hall' });
+  }
+  for (const [px, pz, kind] of [[-14, 10, 'powder_barrel'], [14, 10, 'powder_barrel'], [-14, 30, 'barrel'], [14, 30, 'barrel'], [0, 8, 'medkit'], [0, 32, 'medkit']]) {
+    props.push({ id: nid(kind), kind, x: px, y: kind === 'medkit' ? 0.35 : 0.55, z: pz, sx: 0.9, sy: kind === 'medkit' ? 0.4 : 1.1, sz: 0.9, hp: CONFIG.DESTRUCTIBLES[kind].hp, segment: 3, roomId: 'arena_hall' });
+  }
+
+  const allMelee = Object.keys(CONFIG.MELEE_WEAPONS);
+  const allRanged = Object.keys(CONFIG.RANGED_WEAPONS);
+  const map = {
+    seed, isArena: true, totalLength: ROWS * CELL, wallHeight: WH,
+    grid: { cols: COLS, rows: ROWS, cellSize: CELL, tiles: Array.from(tiles), originX: OX, originZ: OZ },
+    rooms: [hall], portals: [], walls, doors: [], props,
+    torches: [
+      { x: -16, y: 2.8, z: 4, segment: 3 }, { x: 16, y: 2.8, z: 4, segment: 3 },
+      { x: -16, y: 2.8, z: 36, segment: 3 }, { x: 16, y: 2.8, z: 36, segment: 3 },
+      { x: -16, y: 2.8, z: 20, segment: 3 }, { x: 16, y: 2.8, z: 20, segment: 3 }
+    ],
+    interactives: [],
+    weaponCaches: [
+      { id: nid('cache'), x: -12, y: 0.7, z: 20, melee: rng.pick(allMelee), ranged: rng.pick(allRanged), segment: 3 },
+      { id: nid('cache'), x: 12, y: 0.7, z: 20, melee: rng.pick(allMelee), ranged: rng.pick(allRanged), segment: 3 }
+    ],
+    playerSpawns: [
+      { x: -2, y: 1.2, z: 18 }, { x: 2, y: 1.2, z: 18 },
+      { x: -2, y: 1.2, z: 22 }, { x: 2, y: 1.2, z: 22 }
+    ],
+    rescuePoints: [{ x: 0, y: 1.1, z: 20, segment: 3 }],
+    zombieSpawners: [
+      { x: -15, y: 1.1, z: 5, segment: 3 }, { x: 15, y: 1.1, z: 5, segment: 3 },
+      { x: -15, y: 1.1, z: 35, segment: 3 }, { x: 15, y: 1.1, z: 35, segment: 3 }
+    ],
+    evacZone: null, bridgeInfo: null,
+    segments: [{ index: 0, biome: 'castle_port', startZ: 2, endZ: 38, safeStartZ: 38, safeEndZ: 38, spawnX: 0, spawnZ: 20, roomIds: ['arena_hall'] }]
+  };
+  return map;
+}

@@ -319,10 +319,18 @@ export class PhysicsWorld {
       if (!d.alive) continue;
       if (Math.abs(d.angle - d.targetAngle) > 0.01) {
         d.angle += (d.targetAngle - d.angle) * Math.min(1, dt * 8);
-        const half = d.sx / 2;
-        const hingeX = d.baseX - half;
-        const nx = hingeX + Math.cos(d.angle) * half;
-        const nz = d.baseZ + Math.sin(d.angle) * half;
+        let nx = d.baseX, nz = d.baseZ;
+        if (d.sz > d.sx) {
+          const half = d.sz / 2;
+          const hingeZ = d.baseZ - half;
+          nx = d.baseX - Math.sin(d.angle) * half;
+          nz = hingeZ + Math.cos(d.angle) * half;
+        } else {
+          const half = d.sx / 2;
+          const hingeX = d.baseX - half;
+          nx = hingeX + Math.cos(d.angle) * half;
+          nz = d.baseZ + Math.sin(d.angle) * half;
+        }
         d.body.setNextKinematicTranslation({ x: nx, y: d.baseY, z: nz });
         const halfA = -d.angle / 2;
         d.body.setNextKinematicRotation({ x: 0, y: Math.sin(halfA), z: 0, w: Math.cos(halfA) });

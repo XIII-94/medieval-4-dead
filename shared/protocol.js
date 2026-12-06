@@ -3,6 +3,7 @@ export const MSG = {
   ROOM_JOIN: 'room:join',
   LOBBY_SELECT_CLASS: 'lobby:class',
   LOBBY_DIFFICULTY: 'lobby:difficulty',
+  LOBBY_MODE: 'lobby:mode',
   LOBBY_READY: 'lobby:ready',
   LOBBY_START: 'lobby:start',
   INPUT: 'game:input',

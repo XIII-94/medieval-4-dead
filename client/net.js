@@ -8,6 +8,8 @@ export class NetClient {
     this.socket = io();
     this.selfId = null;
     this.map = null;
+    this._liveDoors = new Map();
+    this._drawbridgeOpen = false;
     this.pingMs = 0;
     this.snapshots = [];
     this.inputSeq = 0;
@@ -48,6 +50,7 @@ export class NetClient {
   joinRoom(code, name) { this.socket.emit(MSG.ROOM_JOIN, { code, name }); }
   selectClass(cls) { this.socket.emit(MSG.LOBBY_SELECT_CLASS, { cls }); }
   setDifficulty(difficulty) { this.socket.emit(MSG.LOBBY_DIFFICULTY, { difficulty }); }
+  setGameMode(mode) { this.socket.emit(MSG.LOBBY_MODE, { mode }); }
   toggleReady() { this.socket.emit(MSG.LOBBY_READY); }
   startGame() { this.socket.emit(MSG.LOBBY_START); }
   restart() { this.socket.emit(MSG.RESTART); }
@@ -167,6 +170,31 @@ export class NetClient {
           }
         }
       }
+      // WHY: Коллизия с закрытыми дверями и поднятым мостом убирает «отпружинивание» камеры на клиенте
+      if (this.map.doors) {
+        for (let i = 0; i < this.map.doors.length; i++) {
+          const d = this.map.doors[i];
+          const live = this._liveDoors.get(d.id);
+          if (live && (!live.alive || Math.abs(live.angle) > 0.35)) continue;
+          const hx = d.sx * 0.5 + r, hz = d.sz * 0.5 + r;
+          const dx = pos.x - d.x, dz = pos.z - d.z;
+          if (Math.abs(dx) < hx && Math.abs(dz) < hz) {
+            if (hx - Math.abs(dx) < hz - Math.abs(dz)) { pos.x = d.x + (dx >= 0 ? hx : -hx); vel.x = 0; }
+            else { pos.z = d.z + (dz >= 0 ? hz : -hz); vel.z = 0; }
+          }
+        }
+      }
+      if (!this._drawbridgeOpen && this.map.interactives) {
+        const db = this.map.interactives.find((it) => it.kind === 'drawbridge');
+        if (db) {
+          const hx = db.sx * 0.5 + r, hz = db.sz * 0.5 + r;
+          const dx = pos.x - db.x, dz = pos.z - db.z;
+          if (Math.abs(dx) < hx && Math.abs(dz) < hz) {
+            if (hx - Math.abs(dx) < hz - Math.abs(dz)) { pos.x = db.x + (dx >= 0 ? hx : -hx); vel.x = 0; }
+            else { pos.z = db.z + (dz >= 0 ? hz : -hz); vel.z = 0; }
+          }
+        }
+      }
     }
     if (pos.y <= minY) {
       pos.y = minY;
@@ -181,6 +209,11 @@ export class NetClient {
   }
 
   _reconcileLocal(snap) {
+    if (snap.doors) {
+      for (const d of snap.doors) this._liveDoors.set(d.id, d);
+    }
+    const db = snap.interactives?.find((i) => i.kind === 'drawbridge');
+    if (db) this._drawbridgeOpen = db.state === 'lowered';
     const me = snap.players.find((p) => p.id === this.selfId);
     if (!me) return;
     this.pendingInputs = this.pendingInputs.filter((i) => i.seq > me.ackSeq);

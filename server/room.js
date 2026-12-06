@@ -1,6 +1,6 @@
 import { CONFIG } from '../shared/config.js';
 import { MSG } from '../shared/protocol.js';
-import { generateMap } from '../shared/mapGen.js';
+import { generateMap, generateArenaMap } from '../shared/mapGen.js';
 import { calcMeleeDamage, calcRangedDamage, clamp, dist2D, dist3D } from '../shared/combat.js';
 import { PhysicsWorld } from './physics.js';
 import { AIDirector } from './director.js';
@@ -29,6 +29,9 @@ export class GameRoom {
     this.serverTime = 0;
     this.hostId = null;
     this.difficulty = 'knight';
+    this.gameMode = 'campaign';
+    this.arenaWave = 1;
+    this.arenaWaveCooldown = 0;
   }
 
   addPlayer(socket, name) {
@@ -116,6 +119,12 @@ export class GameRoom {
     this.broadcastRoomState();
   }
 
+  setGameMode(mode) {
+    if ((mode !== 'campaign' && mode !== 'arena') || this.phase !== 'lobby') return;
+    this.gameMode = mode;
+    this.broadcastRoomState();
+  }
+
   selectClass(socketId, cls) {
     const p = this.players.get(socketId);
     if (!p || !CONFIG.CLASSES[cls] || this.phase !== 'lobby') return;
@@ -135,7 +144,9 @@ export class GameRoom {
   startGame(fromCheckpoint = false) {
     if (!fromCheckpoint) {
       this.checkpointSegment = 0;
-      this.map = generateMap(this.seed);
+      this.map = this.gameMode === 'arena' ? generateArenaMap(this.seed) : generateMap(this.seed);
+      this.arenaWave = 1;
+      this.arenaWaveCooldown = 2.0;
     }
     if (this.physics) this.physics.dispose();
     this.physics = new PhysicsWorld(this.map);
@@ -175,6 +186,7 @@ export class GameRoom {
       p.rangedDrawing = false;
       p.jumpAckSeq = 0;
       p.heldPropId = null;
+      p.abilityCd = 0;
       p.roomId = this._roomAt(this.map, p.x, p.z) || 'start';
       p._lastRoom = p.roomId;
       p.segment = this.checkpointSegment;
@@ -261,6 +273,7 @@ export class GameRoom {
     else if (action.type === 'ranged') this._performRanged(p, action.origin, action.dir, action.clientTime, action.charge, action.spreadMult);
     else if (action.type === 'throw' && p.state === 'alive') this._performThrow(p, action.slot, action.origin, action.dir);
     else if (action.type === 'exit_safe_room' && p.state === 'alive') this._exitSafeRoom(p);
+    else if (action.type === 'ability' && p.state === 'alive') this._useClassAbility(p, action.origin, action.dir);
     else if (action.type === 'medkit' && p.state === 'alive') this._useMedkit(p);
     else if (action.type === 'interact' && p.state === 'alive') this._performInteract(p);
     else if (action.type === 'ping') this.broadcastEvent({ kind: 'ping', sender: p.name, x: action.x, y: action.y, z: action.z, label: action.label || 'Метка' });
@@ -440,6 +453,70 @@ export class GameRoom {
     p.cons.medkit -= 1;
     p.hp = Math.min(p.maxHp, p.hp + CONFIG.SURVIVAL.MEDKIT_HEAL);
     this.broadcastEvent({ kind: 'sound', sound: 'heal', x: p.x, y: p.y, z: p.z });
+  }
+
+  // WHY: Уникальная активная способность каждого класса (клавиша R) с серверным КД и визуальным событием
+  _useClassAbility(p, originArr, dirArr) {
+    const ab = CONFIG.CLASSES[p.cls]?.ability;
+    if (!ab || (p.abilityCd || 0) > 0) return;
+    p.abilityCd = ab.cooldown;
+    const fx = dirArr ? dirArr[0] : -Math.sin(p.yaw);
+    const fy = dirArr ? dirArr[1] : 0;
+    const fz = dirArr ? dirArr[2] : -Math.cos(p.yaw);
+    const fl = Math.hypot(fx, fy, fz) || 1;
+    const dx = fx / fl, dy = fy / fl, dz = fz / fl;
+
+    if (p.cls === 'swordsman') {
+      // Боевой клич: отбрасывание + стан в радиусе 4.8 м + 40 стамины
+      p.stamina = Math.min(CONFIG.PHYSICS.MAX_STAMINA, p.stamina + 40);
+      for (const z of [...this.zombies.values()]) {
+        const d = dist2D(p.x, p.z, z.x, z.z);
+        if (d <= 4.8) {
+          z.stunned = Math.max(z.stunned, 2.2);
+          const nx = (z.x - p.x) / (d || 1), nz = (z.z - p.z) / (d || 1);
+          this._damageZombie(z, 22, p.id, { x: nx * 12, z: nz * 12 }, false);
+        }
+      }
+    } else if (p.cls === 'spearman') {
+      // Прорыв строя: рывок вперёд и пробитие всех врагов на линии 5.5 м
+      p.vel.x += dx * 12;
+      p.vel.z += dz * 12;
+      for (const z of [...this.zombies.values()]) {
+        const tx = z.x - p.x, tz = z.z - p.z;
+        const proj = tx * dx + tz * dz;
+        if (proj > 0.3 && proj < 5.5) {
+          const perp = Math.abs(tx * (-dz) + tz * dx);
+          if (perp < 1.35) this._damageZombie(z, 75, p.id, { x: dx * 8, z: dz * 8 }, false);
+        }
+      }
+    } else if (p.cls === 'archer') {
+      // Веерный залп: 3 стрелы под углами -0.14, 0, +0.14
+      const ox = originArr ? originArr[0] : p.x, oy = originArr ? originArr[1] : (p.y + 0.6), oz = originArr ? originArr[2] : p.z;
+      const w = CONFIG.RANGED_WEAPONS[p.ranged] || CONFIG.RANGED_WEAPONS.bow;
+      for (const ang of [-0.14, 0, 0.14]) {
+        const ca = Math.cos(ang), sa = Math.sin(ang);
+        const rx = dx * ca - dz * sa, rz = dx * sa + dz * ca;
+        const id = `proj_${this.nextEntityId++}`;
+        this.projectiles.set(id, {
+          id, kind: p.ranged === 'fire_arrow' ? 'fire_arrow' : 'bow', ownerId: p.id, ownerCls: p.cls, fromZombie: false,
+          x: ox, y: oy, z: oz, vx: rx * 44, vy: dy * 44 + 1.2, vz: rz * 44,
+          gravity: w.gravity || 11.5, damage: Math.round((w.damage || 56) * 0.85), dmgScale: 1.0, fire: p.ranged === 'fire_arrow', stun: 0, ttl: 4.0
+        });
+      }
+    } else if (p.cls === 'crossbowman') {
+      // Бронебойный болт: прошивает до 3 врагов по лучу без учёта брони
+      const ox = originArr ? originArr[0] : p.x, oy = originArr ? originArr[1] : (p.y + 0.6), oz = originArr ? originArr[2] : p.z;
+      const hits = [];
+      for (const z of this.zombies.values()) {
+        const t = this._raySphere({ x: ox, y: oy, z: oz }, { x: dx, y: dy, z: dz }, { x: z.x, y: z.y + 0.35, z: z.z }, z.radius + 0.55);
+        if (t && t < 45) hits.push({ z, t });
+      }
+      hits.sort((a, b) => a.t - b.t);
+      for (const h of hits.slice(0, 3)) {
+        this._damageZombie(h.z, 115, p.id, { x: dx * 9, z: dz * 9 }, true);
+      }
+    }
+    this.broadcastEvent({ kind: 'ability', cls: p.cls, name: ab.name, x: p.x, y: p.y + 0.8, z: p.z });
   }
 
   _performInteract(p) {
@@ -992,7 +1069,14 @@ export class GameRoom {
     const minHistTime = this.serverTime - CONFIG.NET.HISTORY_BUFFER_MS / 1000;
     while (this.history.length > 0 && this.history[0].t < minHistTime) this.history.shift();
 
-    this.director.update(dt, this);
+    for (const p of this.players.values()) {
+      if (p.abilityCd > 0) p.abilityCd = Math.max(0, p.abilityCd - dt);
+    }
+    if (this.gameMode === 'arena') {
+      this._updateArenaWaves(dt);
+    } else {
+      this.director.update(dt, this);
+    }
 
     const anyActive = [...this.players.values()].some((p) => p.state === 'alive');
     if (!anyActive) {
@@ -1310,6 +1394,20 @@ export class GameRoom {
 
   _updateBotAI(bot) {
     if (bot.state !== 'alive') return;
+    // WHY: Умные боты 2.0 — лечатся при HP < 42%, выходят из кислотных луж и отстреливают особых врагов
+    if (bot.hp < bot.maxHp * 0.42 && (bot.cons?.medkit || 0) > 0) {
+      this._useMedkit(bot);
+    }
+    for (const f of this.fires.values()) {
+      if (f.acid && dist2D(bot.x, bot.z, f.x, f.z) < f.r + 0.6) {
+        const ax = bot.x - f.x, az = bot.z - f.z;
+        bot.input.yaw = Math.atan2(-ax, -az);
+        bot.input.moveZ = 1;
+        bot.input.moveX = 0;
+        bot.input.sprint = true;
+        return;
+      }
+    }
     const downed = [...this.players.values()].find((a) => a.id !== bot.id && a.state === 'downed');
     const leader = downed || [...this.players.values()].find((a) => !a.isBot && a.state === 'alive');
 
@@ -1333,6 +1431,13 @@ export class GameRoom {
     if (nearestZ && minD < 3.0) {
       bot.input.yaw = Math.atan2(-(nearestZ.x - bot.x), -(nearestZ.z - bot.z));
       this._performMelee(bot, [(nearestZ.x - bot.x) / minD, 0, (nearestZ.z - bot.z) / minD]);
+      return;
+    }
+    if (nearestZ && minD > 5.0 && minD < 15.0 && bot.ammo > 0 && bot.attackCd <= 0 &&
+        (nearestZ.type === 'archer' || nearestZ.type === 'alchemist' || nearestZ.type === 'monk')) {
+      const dx = nearestZ.x - bot.x, dz = nearestZ.z - bot.z;
+      bot.input.yaw = Math.atan2(-dx, -dz);
+      this._performRanged(bot, [bot.x, bot.y + 0.6, bot.z], [dx / minD, 0.04, dz / minD], Date.now(), 0.9, 1.0);
       return;
     }
 
@@ -1803,6 +1908,37 @@ export class GameRoom {
     return t >= 0 ? t : null;
   }
 
+  _updateArenaWaves(dt) {
+    if (this.zombies.size > 0) return;
+    this.arenaWaveCooldown -= dt;
+    if (this.arenaWaveCooldown > 0) return;
+    const wave = this.arenaWave;
+    const count = Math.min(CONFIG.DIRECTOR.MAX_ACTIVE_ZOMBIES, 5 + wave * 3);
+    const spawners = this.map.zombieSpawners || [{ x: 0, y: 1.1, z: 5 }];
+    for (let i = 0; i < count; i++) {
+      const sp = spawners[i % spawners.length];
+      const zType = this.director.pickZombieType(Math.min(3, Math.floor(wave / 2)));
+      this.spawnZombie(zType, sp.x + (Math.random() - 0.5) * 3, sp.y, sp.z + (Math.random() - 0.5) * 3);
+    }
+    if (wave % 5 === 0) {
+      const sp = spawners[0];
+      this.spawnZombie('executioner', sp.x, sp.y, sp.z);
+      this.broadcastEvent({ kind: 'horde', title: `ВОЛНА ${wave} · ПАЛАЧ НА АРЕНЕ!`, boss: true });
+    } else {
+      this.broadcastEvent({ kind: 'horde', title: `ВОЛНА ${wave} НАЧАЛАСЬ!`, boss: false });
+    }
+    if (wave > 1) {
+      for (const p of this.players.values()) {
+        if (p.state === 'dead') { p.state = 'alive'; p.hp = Math.round(p.maxHp * 0.7); }
+        p.gold = (p.gold || 0) + 45;
+        p.ammo = CONFIG.RANGED_WEAPONS[p.ranged].ammoMax;
+        p.cons.medkit = Math.min(2, (p.cons.medkit || 0) + 1);
+      }
+    }
+    this.arenaWave += 1;
+    this.arenaWaveCooldown = 5.0;
+  }
+
   getSegmentAtZ(z) {
     for (const seg of this.map.segments) {
       if (z <= seg.safeEndZ) return seg.index;
@@ -1818,6 +1954,8 @@ export class GameRoom {
       evacActive: this.evacActive,
       evacTimer: Math.ceil(this.evacTimer),
       directorState: this.director.state,
+      gameMode: this.gameMode,
+      arenaWave: Math.max(1, this.arenaWave - 1),
       players: [...this.players.values()].map((p) => ({
         id: p.id, name: p.name, cls: p.cls, isBot: p.isBot,
         x: +p.x.toFixed(2), y: +p.y.toFixed(2), z: +p.z.toFixed(2), yaw: +p.yaw.toFixed(2),
@@ -1829,7 +1967,8 @@ export class GameRoom {
         vy: Math.round((p.vel?.y || 0) * 100) / 100,
         vz: Math.round((p.vel?.z || 0) * 100) / 100,
         onGround: p.onGround !== false,
-        jumpAck: p.jumpAckSeq || 0
+        jumpAck: p.jumpAckSeq || 0,
+        abilityCd: Math.ceil(p.abilityCd || 0)
       })),
       zombies: [...this.zombies.values()].map((z) => ({
         id: z.id, type: z.type, x: +z.x.toFixed(2), y: +z.y.toFixed(2), z: +z.z.toFixed(2),
@@ -1876,7 +2015,7 @@ export class GameRoom {
 
   broadcastRoomState() {
     this.io.to(this.code).emit(MSG.ROOM_STATE, {
-      code: this.code, phase: this.phase, hostId: this.hostId, difficulty: this.difficulty,
+      code: this.code, phase: this.phase, hostId: this.hostId, difficulty: this.difficulty, gameMode: this.gameMode,
       players: [...this.players.values()].map((p) => ({
         id: p.id, name: p.name, cls: p.cls, ready: p.ready, isBot: p.isBot
       }))

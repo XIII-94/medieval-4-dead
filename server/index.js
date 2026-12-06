@@ -82,6 +82,11 @@ io.on('connection', (socket) => {
     if (room && room.hostId === socket.id) room.setDifficulty(difficulty);
   });
 
+  socket.on(MSG.LOBBY_MODE, ({ mode }) => {
+    const room = rooms.get(socketRoom.get(socket.id));
+    if (room && room.hostId === socket.id) room.setGameMode(mode);
+  });
+
   socket.on(MSG.LOBBY_READY, () => {
     const room = rooms.get(socketRoom.get(socket.id));
     if (room) room.toggleReady(socket.id);

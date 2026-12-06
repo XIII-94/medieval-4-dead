@@ -49,6 +49,7 @@
         </div>
 
         <div class="diff-row"><label>Сложность: <select id="difficulty-select"><option value="recruit">Ополченец (Легко)</option><option value="knight" selected>Рыцарь (Норма)</option><option value="nightmare">Кошмар (Сложно)</option></select></label></div>
+        <div class="diff-row"><label>Режим: <select id="mode-select"><option value="campaign" selected>Кампания (L4D)</option><option value="arena">Арена (Волны)</option></select></label></div>
         <div class="class-picker">
           <button class="cls-btn" data-cls="swordsman">Мечник<small>+15% ближн. бой · Щит</small></button>
           <button class="cls-btn" data-cls="spearman">Копейщик<small>+20% дальн. · Стамина</small></button>
@@ -126,6 +127,7 @@
         <div class="slot" data-slot="2"><b>2</b><span id="slot-2">Масло (1)</span></div>
         <div class="slot" data-slot="3"><b>3</b><span id="slot-3">Камень (2)</span></div>
         <div class="slot" data-slot="4"><b>4</b><span id="slot-4">Аптечка (1)</span></div>
+        <div class="slot" id="slot-box-ability"><b>R</b><span id="slot-ability">Умение</span></div>
       </div>
     </div>
 
@@ -137,6 +139,25 @@
         <button id="m-roll">ПЕРЕКАТ</button>
         <button id="m-interact">E</button>
       </div>
+    </div>
+  </div>
+
+  <div id="pause-screen" class="overlay hidden">
+    <div class="panel pause-box">
+      <h2>ПАУЗА И УПРАВЛЕНИЕ</h2>
+      <div class="controls-grid">
+        <div><b>WASD / Space / Shift</b> — Движение / Прыжок / Бег</div>
+        <div><b>ЛКМ / ПКМ</b> — Атака / Блок (Парирование)</div>
+        <div><b>Q</b> — Ближний / Дальний бой · <b>V</b> — Вид 1/3 лица</div>
+        <div><b>E</b> — Взять бочку / Дверь / Рычаг / Выход из Safe Room</div>
+        <div><b>C / Ctrl</b> — Перекат · <b>R</b> — Умение класса · <b>B</b> — Кузница · <b>1–4</b> — Расходники</div>
+        <div><b>G / Z / X / T</b> — Пинг / За мной / Помощь / Босс</div>
+      </div>
+      <div class="row" style="margin:12px 0;justify-content:center;gap:16px">
+        <label>Громкость <input id="pause-vol" type="range" min="0" max="1" step="0.05" value="0.85" /></label>
+        <label>Мышь <input id="pause-sens" type="range" min="0.3" max="3.0" step="0.1" value="1.0" /></label>
+      </div>
+      <button id="btn-resume" class="btn primary">Продолжить</button>
     </div>
   </div>
 

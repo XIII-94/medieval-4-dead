@@ -234,3 +234,6 @@ input[type="text"] {
   border-radius: 3px; overflow: hidden; pointer-events: none; z-index: 25;
 }
 #reload-fill { height: 100%; width: 0%; background: #ffcf4d; }
+
+.pause-box { max-width: 520px; text-align: center; }
+.controls-grid { display: grid; gap: 6px; margin: 12px 0; font-size: 13px; color: #d8cfc0; text-align: left; }

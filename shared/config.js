@@ -86,6 +86,7 @@ export const CONFIG = {
       startRanged: 'throwing_axe',
       startConsumables: { torch: 2, oil_pot: 1, stone: 2, medkit: 1 },
       hasShield: true,
+      ability: { name: 'Боевой клич', cooldown: 20 },
       color: 0x3b6ea5
     },
     spearman: {
@@ -101,6 +102,7 @@ export const CONFIG = {
       startRanged: 'sling',
       startConsumables: { torch: 1, oil_pot: 1, stone: 3, medkit: 1 },
       hasShield: true,
+      ability: { name: 'Прорыв строя', cooldown: 18 },
       color: 0x3f8f5c
     },
     archer: {
@@ -115,6 +117,7 @@ export const CONFIG = {
       startRanged: 'bow',
       startConsumables: { torch: 2, oil_pot: 2, stone: 1, medkit: 1 },
       hasShield: false,
+      ability: { name: 'Веерный залп', cooldown: 16 },
       color: 0x9c7b38
     },
     crossbowman: {
@@ -129,6 +132,7 @@ export const CONFIG = {
       startRanged: 'crossbow',
       startConsumables: { torch: 1, oil_pot: 1, stone: 2, medkit: 2 },
       hasShield: false,
+      ability: { name: 'Бронебойный болт', cooldown: 20 },
       color: 0x8f3f4a
     }
   },

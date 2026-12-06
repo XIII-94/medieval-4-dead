@@ -503,6 +503,29 @@ class GameClient {
     document.getElementById('btn-ready').onclick = () => this.net.toggleReady();
     document.getElementById('btn-start').onclick = () => this.net.startGame();
     document.getElementById('btn-restart').onclick = () => this.net.restart();
+    const pauseEl = document.getElementById('pause-screen');
+    const pVol = document.getElementById('pause-vol');
+    const pSens = document.getElementById('pause-sens');
+    if (pVol) pVol.oninput = () => this.audio?.setVolume(Number(pVol.value));
+    if (pSens) pSens.oninput = () => this.input?.setSensitivity(pSens.value);
+    const btnResume = document.getElementById('btn-resume');
+    if (btnResume) {
+      btnResume.onclick = () => {
+        pauseEl?.classList.add('hidden');
+        try { this.canvas.requestPointerLock?.(); } catch {}
+      };
+    }
+    document.addEventListener('pointerlockchange', () => {
+      if (!this.playing || !pauseEl) return;
+      const locked = document.pointerLockElement === this.canvas;
+      const forgeOpen = !document.getElementById('forge-panel')?.classList.contains('hidden');
+      const endOpen = !document.getElementById('end-screen')?.classList.contains('hidden');
+      if (locked) pauseEl.classList.add('hidden');
+      else if (!forgeOpen && !endOpen && !this.input?.isTouch) {
+        if (pSens && this.input) pSens.value = String(this.input.sensitivity);
+        pauseEl.classList.remove('hidden');
+      }
+    });
     const dSel = document.getElementById('difficulty-select');
     if (dSel) dSel.onchange = () => this.net.setDifficulty(dSel.value);
     document.querySelectorAll('#forge-panel [data-up]').forEach((btn) => {
@@ -911,8 +934,10 @@ class GameClient {
     for (const inter of map.interactives) {
       if (inter.kind !== 'drawbridge') continue;
       const bridge = new THREE.Mesh(new THREE.BoxGeometry(inter.sx, inter.sy, inter.sz), this.mats.wood);
-      bridge.position.set(inter.x, 3.8, inter.z);
-      bridge.rotation.x = Math.PI / 2.2;
+      const dbTiltSign = inter.leverX < inter.x ? 1 : -1;
+      bridge.position.set(inter.x, 2.4, inter.z);
+      if (map.bridgeInfo) bridge.rotation.z = dbTiltSign * (Math.PI / 2.2);
+      else bridge.rotation.x = Math.PI / 2.2;
       this.scene.add(bridge);
       this.drawbridgeMesh = { mesh: bridge, base: inter };
 
@@ -1373,6 +1398,19 @@ class GameClient {
         }
       }
       this.input.nearbyPropId = bestPropId;
+      // WHY: Мягкая подсветка поднимаемого предмета в радиусе [E] повышает читаемость интерактива
+      if (this._highlightedPropId !== bestPropId) {
+        if (this._highlightedPropId) {
+          const prevM = this.propMeshes.get(this._highlightedPropId);
+          if (prevM?.material?.emissive) prevM.material.emissive.setHex(0x000000);
+        }
+        this._highlightedPropId = bestPropId;
+        if (bestPropId) {
+          const curM = this.propMeshes.get(bestPropId);
+          if (curM?.material && curM.material === this.mats.wood) curM.material = curM.material.clone();
+          if (curM?.material?.emissive) curM.material.emissive.setHex(0x4a3514);
+        }
+      }
       const hintEl = document.getElementById('interact-hint');
       if (hintEl) {
         if (this.heldPropId) {
@@ -2223,8 +2261,14 @@ class GameClient {
     for (const inter of next.interactives) {
       if (inter.kind === 'drawbridge' && this.drawbridgeMesh) {
         const p = inter.progress;
-        this.drawbridgeMesh.mesh.rotation.x = (1 - p) * (Math.PI / 2.2);
-        this.drawbridgeMesh.mesh.position.y = 0.25 + (1 - p) * 3.55;
+        if (this.map?.bridgeInfo) {
+          const sign = this.drawbridgeMesh.base.leverX < this.drawbridgeMesh.base.x ? 1 : -1;
+          this.drawbridgeMesh.mesh.rotation.z = sign * (1 - p) * (Math.PI / 2.2);
+          this.drawbridgeMesh.mesh.position.y = 0.25 + (1 - p) * 2.15;
+        } else {
+          this.drawbridgeMesh.mesh.rotation.x = (1 - p) * (Math.PI / 2.2);
+          this.drawbridgeMesh.mesh.position.y = 0.25 + (1 - p) * 3.55;
+        }
       } else if (inter.kind === 'safe_room_gate') {
         const gm = this.safeGateMeshes.get(inter.id);
         if (gm && inter.state === 'exit_open') {

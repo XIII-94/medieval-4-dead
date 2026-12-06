@@ -119,6 +119,7 @@ export class InputManager {
       if (e.code === 'KeyX') this.onAction('quick_ping', 'Нужна помощь!');
       if (e.code === 'KeyT') this.onAction('quick_ping', 'Опасность / Босс!');
       if (e.code === 'KeyB') this.onAction('toggle_forge');
+      if (e.code === 'KeyR') this.onAction('ability');
       if (e.code === 'Digit1') this.onAction('throw', 1);
       if (e.code === 'Digit2') this.onAction('throw', 2);
       if (e.code === 'Digit3') this.onAction('throw', 3);

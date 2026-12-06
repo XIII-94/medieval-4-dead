@@ -1897,10 +1897,16 @@ export class ZombieCorpseManager {
 export function createDoorMesh(d, mats) {
   const pivot = new THREE.Group();
   const mesh = new THREE.Mesh(new THREE.BoxGeometry(d.sx, d.sy, d.sz), mats.wood.clone());
-  mesh.position.x = d.sx / 2;
+  // WHY: В L4D-карте двери бывают как вдоль X, так и вдоль Z — ставим петлю строго по длинной оси двери
+  if (d.sz > d.sx) {
+    mesh.position.z = d.sz / 2;
+    pivot.position.set(d.x, d.y, d.z - d.sz / 2);
+  } else {
+    mesh.position.x = d.sx / 2;
+    pivot.position.set(d.x - d.sx / 2, d.y, d.z);
+  }
   mesh.castShadow = true;
   mesh.receiveShadow = true;
-  pivot.position.set(d.x - d.sx / 2, d.y, d.z);
   pivot.add(mesh);
   pivot.userData.mesh = mesh;
   return pivot;
