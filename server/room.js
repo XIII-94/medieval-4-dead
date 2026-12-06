@@ -205,6 +205,10 @@ export class GameRoom {
     };
     p.ackSeq = data.seq || p.ackSeq;
     if (p.input.jump) p.jumpBufTimer = CONFIG.PHYSICS.JUMP_BUFFER;
+    // WHY: KeyE теперь edge-triggered через sample().interact — вызываем _performInteract(p) прямо при получении true
+    if (p.input.interact && p.state === 'alive' && !p.grabbedBy) {
+      this._performInteract(p);
+    }
   }
 
   handleAction(socketId, action) {

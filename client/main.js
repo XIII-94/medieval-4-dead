@@ -50,6 +50,13 @@ const ZOMBIE_MINIMAP_COLORS = {
   executioner: '#ff00aa'
 };
 
+const LOD_DIST = {
+  ULTRA:  { detail: 14, mid: 28, silhouette: 48 },
+  HIGH:   { detail: 12, mid: 25, silhouette: 45 },
+  MEDIUM: { detail: 8,  mid: 18, silhouette: 35 },
+  LOW:    { detail: 5,  mid: 12, silhouette: 25 }
+};
+
 const SHADOW_BOUNDS = {
   ULTRA:  { d: 34, far: 110 },
   HIGH:   { d: 24, far: 90 },
@@ -959,7 +966,13 @@ class GameClient {
       }
       this.bloodPool.spawn(ev.x, ev.z);
       const targetMesh = ev.isPlayer ? this.playerMeshes.get(ev.targetId) : this.zombieMeshes.get(ev.targetId);
-      triggerFlinch(targetMesh, weight);
+      let hitDir = 'front';
+      if (targetMesh && ev.isPlayer) {
+        const fwdX = -Math.sin(this.input.yaw), fwdZ = -Math.cos(this.input.yaw);
+        const hx = ev.x - this.net.localPos.x, hz = ev.z - this.net.localPos.z;
+        if (fwdX * hx + fwdZ * hz < 0) hitDir = 'back';
+      }
+      triggerFlinch(targetMesh, weight, { dir: hitDir });
 
       const distToMe = Math.hypot(ev.x - this.net.localPos.x, ev.z - this.net.localPos.z);
       if (ev.isPlayer && ev.targetId === this.net.selfId) {
@@ -1213,7 +1226,16 @@ class GameClient {
       while (dyaw > Math.PI) dyaw -= Math.PI * 2;
       while (dyaw < -Math.PI) dyaw += Math.PI * 2;
       mesh.rotation.y += dyaw * Math.min(1, dt * 12);
-      animateCharacter(mesh, { hp: zNext.hp, maxHp: zNext.maxHp, stunned: zNext.stunned }, dt, this.camera.position);
+      const dist2 = mesh.position.distanceToSquared(this.camera.position);
+      const qLabel = this.quality?.ladder?.[this.quality.level]?.label || this.qualityName || 'HIGH';
+      const lod = LOD_DIST[qLabel] || LOD_DIST.HIGH;
+      const lodSimple = dist2 > lod.detail * lod.detail;
+      const showDetail = dist2 <= lod.mid * lod.mid;
+      const details = mesh.userData.rig?.detailObjects;
+      if (details) {
+        for (let di = 0; di < details.length; di++) details[di].visible = showDetail;
+      }
+      animateCharacter(mesh, { hp: zNext.hp, maxHp: zNext.maxHp, stunned: zNext.stunned, lodSimple }, dt, this.camera.position);
       if (zNext.burning && Math.random() < 0.25) {
         this.particles.emit(mesh.position.x, mesh.position.y + 0.6, mesh.position.z, 1, 0xff6600, 1.5, -2, 0.4);
       }

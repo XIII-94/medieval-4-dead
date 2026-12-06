@@ -12,11 +12,108 @@ const SHARED_MATS = {
   skin: new THREE.MeshStandardMaterial({ color: 0xd9b89c, roughness: 0.82 }),
   crimson: new THREE.MeshStandardMaterial({ color: 0x8a1c1c, roughness: 0.78 }),
   hoodDark: new THREE.MeshStandardMaterial({ color: 0x201918, roughness: 0.94 }),
+  ragCloth: new THREE.MeshStandardMaterial({ color: 0x3a362e, roughness: 0.94, side: THREE.DoubleSide }),
   fletch: new THREE.MeshBasicMaterial({ color: 0xe8e0d0 }),
-  fletchFire: new THREE.MeshBasicMaterial({ color: 0xff7722 })
+  fletchFire: new THREE.MeshBasicMaterial({ color: 0xff7722 }),
+  bone: new THREE.MeshStandardMaterial({ color: 0xd8d2c2, roughness: 0.86, metalness: 0.05 }),
+  knightArmor: new THREE.MeshStandardMaterial({ color: 0x555d68, roughness: 0.34, metalness: 0.82 }),
+  // WHY: Единый flash-материал позволяет подсвечивать конкретного зомби на 60 мс без клонирования материалов на 60+ мобов
+  hitFlash: new THREE.MeshStandardMaterial({ color: 0xffffff, emissive: 0xffffff, emissiveIntensity: 1.4, roughness: 0.4 })
 };
 
-// WHY: LatheGeometry даёт выразительный low-poly силуэт шлемов, наплечников и торсов без загрузки GLTF
+// WHY: Палитра из 6 закешированных материалов кожи (Пакет 4.2) даёт вариативность орды без 60+ shader-программ
+const SKIN_PALETTE = [
+  { h: 0.22, s: 0.14, l: 0.30 },
+  { h: 0.24, s: 0.18, l: 0.34 },
+  { h: 0.20, s: 0.10, l: 0.28 },
+  { h: 0.26, s: 0.20, l: 0.32 },
+  { h: 0.23, s: 0.16, l: 0.36 },
+  { h: 0.25, s: 0.12, l: 0.29 }
+].map(({ h, s, l }) => {
+  const m = new THREE.MeshStandardMaterial({ roughness: 0.9, metalness: 0.05 });
+  m.color.setHSL(h, s, l);
+  return m;
+});
+
+const ZOMBIE_EYE_COLORS = {
+  peasant: 0xff3300,
+  pitchfork: 0xffaa00,
+  runner: 0xffaa00,
+  knight: 0xff2200,
+  brute: 0xff2200,
+  archer: 0x22ffcc,
+  spitter: 0x22ffcc,
+  monk: 0xffff66,
+  bomber: 0x88ff22,
+  executioner: 0xff00aa
+};
+
+// Кеш emissive-материалов глаз (1 материал на тип зомби)
+const EYE_MAT_CACHE = {};
+function getZombieEyeMat(type) {
+  if (!EYE_MAT_CACHE[type]) {
+    const col = ZOMBIE_EYE_COLORS[type] || 0xff3300;
+    EYE_MAT_CACHE[type] = new THREE.MeshStandardMaterial({
+      color: 0x0a0000,
+      emissive: col,
+      emissiveIntensity: 1.8,
+      roughness: 0.4
+    });
+  }
+  return EYE_MAT_CACHE[type];
+}
+
+// WHY: Процедурный шум на нижнем крае ткани (Пакет 2.2) убирает «стерильность» цилиндров плащей и юбок
+function tatterCloth(geo, amount = 0.03) {
+  const pos = geo.attributes.position;
+  for (let i = 0; i < pos.count; i++) {
+    const y = pos.getY(i);
+    const edge = Math.max(0, -y * 0.5);
+    pos.setX(i, pos.getX(i) + (Math.random() - 0.5) * amount * edge);
+    pos.setZ(i, pos.getZ(i) + (Math.random() - 0.5) * amount * edge);
+  }
+  pos.needsUpdate = true;
+  geo.computeVertexNormals();
+  return geo;
+}
+
+// WHY: Сегментированная конечность upper -> joint (сфера-шарнир) -> lower даёт естественный сгиб в локте/колене (+6 tris)
+function makeLimb(upperLen, lowerLen, thick, mat, taper = 0.85) {
+  const root = new THREE.Group();
+  const upper = new THREE.Mesh(new THREE.CylinderGeometry(thick * taper, thick, upperLen, 6), mat);
+  upper.position.y = -upperLen * 0.5;
+  upper.castShadow = true;
+  root.add(upper);
+
+  const joint = new THREE.Group();
+  joint.position.y = -upperLen;
+  const pivot = new THREE.Mesh(new THREE.SphereGeometry(thick * 0.95, 6, 4), mat);
+  joint.add(pivot);
+
+  const lower = new THREE.Mesh(new THREE.CylinderGeometry(thick * 0.75, thick * taper, lowerLen, 6), mat);
+  lower.position.y = -lowerLen * 0.5;
+  lower.castShadow = true;
+  joint.add(lower);
+
+  root.add(joint);
+  return { root, upper, joint, lower };
+}
+
+// WHY: Spring-цепочка для плаща/юбки (Пакет 3.1) создаёт вторичное движение при беге и поворотах за 0 полигонов
+function animateCloth(cloth, dt, angularVel) {
+  const s = cloth.state;
+  const stiffness = 42;
+  const damping = 8;
+  s.vel += (-stiffness * s.angle - damping * s.vel) * dt;
+  s.velX += (-stiffness * s.ax - damping * s.velX) * dt;
+  s.angle += s.vel * dt;
+  s.ax += (angularVel * 0.4) * dt;
+  s.angle = Math.max(-0.55, Math.min(0.55, s.angle));
+  s.ax = Math.max(-0.45, Math.min(0.45, s.ax));
+  cloth.bone.rotation.z = s.angle;
+  cloth.bone.rotation.x = 0.14 + s.ax;
+}
+
 function createLatheHelmet(style, mat) {
   let pts;
   if (style === 'kettle') {
@@ -35,7 +132,6 @@ function createLatheHelmet(style, mat) {
       new THREE.Vector2(0.26, -0.02)
     ];
   } else {
-    // Рыцарский бацинет / барбют
     pts = [
       new THREE.Vector2(0.01, 0.3),
       new THREE.Vector2(0.17, 0.24),
@@ -43,8 +139,7 @@ function createLatheHelmet(style, mat) {
       new THREE.Vector2(0.19, -0.04)
     ];
   }
-  const geo = new THREE.LatheGeometry(pts, 8);
-  const mesh = new THREE.Mesh(geo, mat);
+  const mesh = new THREE.Mesh(new THREE.LatheGeometry(pts, 8), mat);
   mesh.castShadow = true;
   return mesh;
 }
@@ -72,7 +167,6 @@ export function createWeaponModel(weaponId) {
     const core = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.05, 0.24, 6), SHARED_MATS.darkSteel);
     core.position.y = 0.8;
     g.add(haft, core);
-    // 6 боевых перьев булавы
     for (let i = 0; i < 6; i++) {
       const flange = new THREE.Mesh(new THREE.BoxGeometry(0.022, 0.22, 0.14), SHARED_MATS.steel);
       flange.position.y = 0.8;
@@ -94,7 +188,6 @@ export function createWeaponModel(weaponId) {
     tip.position.y = 1.88;
     g.add(shaft, collar, tip);
   } else {
-    // Полуторный меч с гардой, навершием и гранёным клинком
     const grip = new THREE.Mesh(new THREE.CylinderGeometry(0.024, 0.028, 0.26, 6), SHARED_MATS.leather);
     const pommel = new THREE.Mesh(new THREE.OctahedronGeometry(0.048, 0), SHARED_MATS.gold);
     pommel.position.y = -0.14;
@@ -141,7 +234,6 @@ function makeSculptedTorso(scale, mat, isSkeleton = false) {
     new THREE.Vector2(0.01, 0.7 * scale)
   ];
   const geo = new THREE.LatheGeometry(pts, 7);
-  // WHY: Слегка сплющиваем торс по Z, чтобы фигура читалась как анатомичная грудная клетка, а не бочка
   geo.scale(1.05, 1.0, 0.68);
   const mesh = new THREE.Mesh(geo, mat);
   mesh.castShadow = true;
@@ -155,31 +247,41 @@ export function createPlayerMesh(cls) {
   const root = new THREE.Group();
   group.add(root);
 
-  const tunicMat = new THREE.MeshStandardMaterial({ color: cfg.color, roughness: 0.72, metalness: 0.22 });
+  const tunicMat = new THREE.MeshStandardMaterial({ color: cfg.color, roughness: 0.72, metalness: 0.22, side: THREE.DoubleSide });
+  const detailObjects = [];
 
   const torso = new THREE.Group();
-  torso.position.y = 0.06;
+  const baseTorsoY = 0.06;
+  torso.position.y = baseTorsoY;
   const chest = makeSculptedTorso(1.0, tunicMat, false);
+
   const belt = new THREE.Mesh(new THREE.CylinderGeometry(0.25, 0.25, 0.09, 7), SHARED_MATS.leather);
   belt.scale.set(1.06, 1, 0.72);
   belt.position.y = 0.1;
+  belt.userData.layer = 'detail';
+  detailObjects.push(belt);
 
-  // Наплечники (паульдроны) для выразительного средневекового силуэта
   const pauldronGeo = new THREE.SphereGeometry(0.14, 7, 6, 0, Math.PI * 2, 0, Math.PI * 0.62);
   const pL = new THREE.Mesh(pauldronGeo, SHARED_MATS.darkSteel);
   pL.position.set(-0.34, 0.62, 0);
   pL.rotation.z = 0.35;
+  pL.userData.layer = 'detail';
   const pR = new THREE.Mesh(pauldronGeo, SHARED_MATS.darkSteel);
   pR.position.set(0.34, 0.62, 0);
   pR.rotation.z = -0.35;
+  pR.userData.layer = 'detail';
+  detailObjects.push(pL, pR);
 
-  const cape = new THREE.Mesh(new THREE.BoxGeometry(0.46, 0.72, 0.04), tunicMat);
-  cape.position.set(0, 0.25, 0.19);
-  cape.rotation.x = 0.14;
-  torso.add(chest, belt, pL, pR, cape);
+  // Плащ с рваным краем и spring-анимацией (Пакет 2.2 + 3.1)
+  const capePivot = new THREE.Group();
+  capePivot.position.set(0, 0.62, 0.19);
+  const capeGeo = tatterCloth(new THREE.CylinderGeometry(0.22, 0.36, 0.78, 8, 4, true, -0.75, 1.5), 0.04);
+  const capeMesh = new THREE.Mesh(capeGeo, tunicMat);
+  capeMesh.position.y = -0.38;
+  capePivot.add(capeMesh);
+  torso.add(chest, belt, pL, pR, capePivot);
   root.add(torso);
 
-  // Голова + классовый шлем
   const head = new THREE.Group();
   head.position.set(0, 0.71, 0);
   const skull = new THREE.Mesh(new THREE.DodecahedronGeometry(0.18, 0), SHARED_MATS.skin);
@@ -187,48 +289,38 @@ export function createPlayerMesh(cls) {
   skull.castShadow = true;
   head.add(skull);
 
+  let helmet = null;
   if (cls === 'archer') {
-    const hood = createLatheHelmet('hood', tunicMat);
-    hood.position.set(0, 0.08, 0.02);
-    head.add(hood);
+    helmet = createLatheHelmet('hood', tunicMat);
+    helmet.position.set(0, 0.08, 0.02);
+    head.add(helmet);
   } else if (cls === 'swordsman') {
-    const helm = createLatheHelmet('knight', SHARED_MATS.darkSteel);
-    helm.position.y = 0.08;
+    helmet = createLatheHelmet('knight', SHARED_MATS.darkSteel);
+    helmet.position.y = 0.08;
     const plume = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.16, 0.34), SHARED_MATS.crimson);
     plume.position.set(0, 0.38, 0.02);
-    head.add(helm, plume);
+    plume.userData.layer = 'detail';
+    detailObjects.push(plume);
+    head.add(helmet, plume);
   } else {
-    const kettle = createLatheHelmet('kettle', SHARED_MATS.darkSteel);
-    kettle.position.y = 0.14;
-    head.add(kettle);
+    helmet = createLatheHelmet('kettle', SHARED_MATS.darkSteel);
+    helmet.position.y = 0.14;
+    head.add(helmet);
   }
   torso.add(head);
 
-  // Правая рука + оружие
-  const armR = new THREE.Group();
-  armR.position.set(0.36, 0.6, 0);
-  const upperR = new THREE.Mesh(new THREE.CylinderGeometry(0.075, 0.065, 0.52, 6), tunicMat);
-  upperR.position.y = -0.24;
-  upperR.castShadow = true;
-  const gauntletR = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.16, 0.12), SHARED_MATS.darkSteel);
-  gauntletR.position.y = -0.52;
+  // Сегментированные руки (Пакет 2.1)
+  const armR = makeLimb(0.28, 0.26, 0.072, tunicMat);
+  armR.root.position.set(0.36, 0.6, 0);
   const weaponMount = new THREE.Group();
-  weaponMount.position.set(0, -0.52, -0.06);
+  weaponMount.position.set(0, -0.25, -0.05);
   weaponMount.rotation.x = -Math.PI / 2.2;
   weaponMount.add(createWeaponModel(cfg.startMelee));
-  armR.add(upperR, gauntletR, weaponMount);
-  torso.add(armR);
+  armR.joint.add(weaponMount);
+  torso.add(armR.root);
 
-  // Левая рука + щит
-  const armL = new THREE.Group();
-  armL.position.set(-0.36, 0.6, 0);
-  const upperL = new THREE.Mesh(new THREE.CylinderGeometry(0.075, 0.065, 0.52, 6), tunicMat);
-  upperL.position.y = -0.24;
-  upperL.castShadow = true;
-  const gauntletL = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.16, 0.12), SHARED_MATS.darkSteel);
-  gauntletL.position.y = -0.52;
-  armL.add(upperL, gauntletL);
-
+  const armL = makeLimb(0.28, 0.26, 0.072, tunicMat);
+  armL.root.position.set(-0.36, 0.6, 0);
   const shieldMount = new THREE.Group();
   if (cfg.hasShield) {
     const shShape = new THREE.Shape();
@@ -244,47 +336,29 @@ export function createPlayerMesh(cls) {
     const boss = new THREE.Mesh(new THREE.SphereGeometry(0.08, 7, 6), SHARED_MATS.darkSteel);
     boss.position.x = -0.04;
     shieldMount.add(shield, boss);
-    shieldMount.position.set(-0.1, -0.34, -0.14);
+    shieldMount.position.set(-0.1, -0.14, -0.14);
   }
-  armL.add(shieldMount);
-  torso.add(armL);
+  armL.joint.add(shieldMount);
+  torso.add(armL.root);
 
-  // Двухсегментные ноги (бедро + голень с коленом для IK-сгибания)
-  const makeLeg = (xOff) => {
-    const hip = new THREE.Group();
-    hip.position.set(xOff, 0.06, 0);
-    const thigh = new THREE.Mesh(new THREE.CylinderGeometry(0.095, 0.08, 0.38, 6), SHARED_MATS.leather);
-    thigh.position.y = -0.19;
-    thigh.castShadow = true;
-    const knee = new THREE.Group();
-    knee.position.y = -0.38;
-    const shin = new THREE.Mesh(new THREE.CylinderGeometry(0.078, 0.07, 0.34, 6), SHARED_MATS.boot);
-    shin.position.y = -0.17;
-    shin.castShadow = true;
-    const foot = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.1, 0.24), SHARED_MATS.boot);
-    foot.position.set(0, -0.34, -0.05);
-    knee.add(shin, foot);
-    hip.add(thigh, knee);
-    hip.userData.knee = knee;
-    return hip;
-  };
-  const legL = makeLeg(-0.15);
-  const legR = makeLeg(0.15);
-  root.add(legL, legR);
+  // Сегментированные ноги (Пакет 2.1)
+  const legL = makeLimb(0.36, 0.36, 0.09, SHARED_MATS.leather);
+  legL.root.position.set(-0.15, 0.06, 0);
+  legL.lower.material = SHARED_MATS.boot;
+  const legR = makeLimb(0.36, 0.36, 0.09, SHARED_MATS.leather);
+  legR.root.position.set(0.15, 0.06, 0);
+  legR.lower.material = SHARED_MATS.boot;
+  root.add(legL.root, legR.root);
   root.position.y = -0.22;
 
   group.userData.rig = {
     root, torso, head, armL, armR, legL, legR, weaponMount, shieldMount,
+    helmet, cape: { bone: capePivot, state: { angle: 0, vel: 0, ax: 0, velX: 0 } },
+    skinMat: tunicMat, flashMeshes: [chest, skull], detailObjects, baseTorsoY,
     currentWeapon: cfg.startMelee,
-    walkPhase: 0,
-    swingPhase: 0, // 0..1 (anticipation -> impact -> recovery)
-    swingActive: false,
-    hurtT: 0,
-    flinchSign: 1,
-    rollAngle: 0,
-    prevX: null,
-    prevZ: null,
-    // WHY: Плавные веса состояний исключают резкие щелчки поз при смене idle/walk/run/block/downed
+    walkPhase: 0, swingPhase: 0, swingActive: false,
+    hurtT: 0, flinchSign: 1, flinch: null, flashState: null,
+    rollAngle: 0, prevX: null, prevZ: null,
     weights: { move: 0, run: 0, block: 0, draw: 0, downed: 0 }
   };
   return group;
@@ -305,132 +379,164 @@ export function triggerMeleeSwing(mesh) {
   rig.swingPhase = 0.001;
 }
 
-export function triggerFlinch(mesh, amount = 1.0) {
+// WHY: Обратно совместимый triggerFlinch(mesh, weight, opts): включает 60 мс белый hit-flash + направленный flinch без setTimeout
+export function triggerFlinch(mesh, amount = 1.0, opts = {}) {
   const rig = mesh?.userData?.rig;
   if (!rig) return;
-  // WHY: Палач (мини-босс) почти не отшатывается от лёгких ударов — ощущается «тяжеловесным»
-  const resist = rig.type === 'executioner' ? 0.22 : rig.type === 'knight' ? 0.55 : 1.0;
-  rig.hurtT = Math.min(1.0, amount * resist);
-  rig.flinchSign = Math.random() > 0.5 ? 1 : -1;
+  const resist = rig.type === 'executioner' ? 0.25 : rig.type === 'knight' ? 0.55 : 1.0;
+  const mag = Math.min(1.0, amount * resist);
+
+  if (!rig.flinch) rig.flinch = { t: 0, dur: 0.35, mag: 0, dir: 'front' };
+  rig.flinch.t = 0;
+  rig.flinch.mag = mag;
+  rig.flinch.dir = opts.dir || 'front';
+
+  if (rig.flashMeshes && rig.flashMeshes.length > 0) {
+    if (!rig.flashState) rig.flashState = { t: 0, dur: 0.06, active: false };
+    rig.flashState.t = 0;
+    rig.flashState.active = true;
+    for (let i = 0; i < rig.flashMeshes.length; i++) {
+      rig.flashMeshes[i].material = SHARED_MATS.hitFlash;
+    }
+  }
 }
 
 export function createZombieMesh(type) {
-  const cfg = CONFIG.ZOMBIES[type] || CONFIG.ZOMBIES.peasant;
   const group = new THREE.Group();
   const root = new THREE.Group();
   group.add(root);
 
+  const seed = Math.random();
+  group.userData.variationSeed = seed;
+
   const scale = type === 'executioner' ? 1.5 : type === 'knight' ? 1.14 : 1.0;
   const isSkeleton = type === 'archer';
+  const detailObjects = [];
 
-  const bodyMat = new THREE.MeshStandardMaterial({
-    color: cfg.color,
-    roughness: type === 'knight' ? 0.34 : 0.9,
-    metalness: type === 'knight' ? 0.82 : 0.05
-  });
-  const limbMat = new THREE.MeshStandardMaterial({
-    color: isSkeleton ? 0xd8d2c2 : type === 'knight' ? 0x454c56 : 0x4f5941,
-    roughness: type === 'knight' ? 0.4 : 0.9,
-    metalness: type === 'knight' ? 0.78 : 0.05
-  });
+  // Пакет 4.2: переиспользуемая палитра из 6 материалов кожи (0 новых клонированных шейдеров)
+  const skinMat = isSkeleton
+    ? SHARED_MATS.bone
+    : type === 'knight'
+      ? SHARED_MATS.knightArmor
+      : SKIN_PALETTE[Math.floor(seed * SKIN_PALETTE.length)];
 
   const torso = new THREE.Group();
-  torso.position.y = 0.06 * scale;
-  const chest = makeSculptedTorso(scale, bodyMat, isSkeleton);
+  const baseTorsoY = 0.06 * scale;
+  torso.position.y = baseTorsoY;
+  const chest = makeSculptedTorso(scale, skinMat, isSkeleton);
   torso.add(chest);
+
+  // Пакет 2.2 + 3.1: рваная юбка/тряпки для крестьянина и монаха
+  let skirt = null;
+  if (type === 'peasant' || type === 'monk' || type === 'pitchfork') {
+    const skGeo = tatterCloth(new THREE.CylinderGeometry(0.22 * scale, 0.34 * scale, 0.55 * scale, 7, 3, true), 0.04);
+    skirt = new THREE.Mesh(skGeo, type === 'monk' ? SHARED_MATS.crimson : SHARED_MATS.ragCloth);
+    skirt.position.y = -0.18 * scale;
+    skirt.rotation.x += (seed - 0.5) * 0.2;
+    skirt.userData.layer = 'detail';
+    detailObjects.push(skirt);
+    torso.add(skirt);
+  }
   root.add(torso);
 
   const head = new THREE.Group();
   head.position.set(0, 0.7 * scale, 0);
-  const skull = new THREE.Mesh(new THREE.DodecahedronGeometry(0.18 * scale, 0), limbMat);
+  const skull = new THREE.Mesh(new THREE.DodecahedronGeometry(0.18 * scale, 0), skinMat);
   skull.position.y = 0.16 * scale;
   skull.castShadow = true;
   head.add(skull);
 
-  const eyeMat = new THREE.MeshBasicMaterial({ color: type === 'executioner' ? 0xff2200 : type === 'monk' ? 0xff55cc : 0xd9ff44 });
-  const eyeL = new THREE.Mesh(new THREE.BoxGeometry(0.055 * scale, 0.045 * scale, 0.045 * scale), eyeMat);
-  const eyeR = eyeL.clone();
-  eyeL.position.set(-0.07 * scale, 0.19 * scale, -0.15 * scale);
-  eyeR.position.set(0.07 * scale, 0.19 * scale, -0.15 * scale);
+  // Пакет 1.1: Emissive-глаза SphereGeometry(0.032, 6, 4) — сохраняем в rig.eyeMat и rig.eyes
+  const eyeMat = getZombieEyeMat(type);
+  const eyeGeo = new THREE.SphereGeometry(0.032 * scale, 6, 4);
+  const eyeL = new THREE.Mesh(eyeGeo, eyeMat);
+  const eyeR = new THREE.Mesh(eyeGeo, eyeMat);
+  eyeL.position.set(-0.065 * scale, 0.19 * scale, -0.165 * scale);
+  eyeR.position.set(0.065 * scale, 0.19 * scale, -0.165 * scale);
   head.add(eyeL, eyeR);
 
+  // Шлем / капюшон (для части крестьян — случайный шлем 30%)
+  let helmet = null;
   if (type === 'knight') {
-    const helm = createLatheHelmet('knight', SHARED_MATS.darkSteel);
-    helm.scale.setScalar(scale);
-    helm.position.y = 0.08 * scale;
+    helmet = createLatheHelmet('knight', SHARED_MATS.darkSteel);
+    helmet.scale.setScalar(scale);
+    helmet.position.y = 0.08 * scale;
     const crest = new THREE.Mesh(new THREE.BoxGeometry(0.09 * scale, 0.22 * scale, 0.38 * scale), SHARED_MATS.crimson);
     crest.position.set(0, 0.38 * scale, 0);
-    head.add(helm, crest);
+    crest.userData.layer = 'detail';
+    detailObjects.push(crest);
+    head.add(helmet, crest);
   } else if (type === 'monk') {
-    const hood = createLatheHelmet('hood', new THREE.MeshStandardMaterial({ color: 0x3b121c, roughness: 0.9 }));
-    hood.scale.setScalar(scale);
-    hood.position.y = 0.08 * scale;
-    head.add(hood);
+    helmet = createLatheHelmet('hood', SHARED_MATS.crimson);
+    helmet.scale.setScalar(scale);
+    helmet.position.y = 0.08 * scale;
+    head.add(helmet);
   } else if (type === 'executioner') {
-    const hood = createLatheHelmet('hood', SHARED_MATS.hoodDark);
-    hood.scale.setScalar(scale * 1.05);
-    hood.position.y = 0.06 * scale;
-    head.add(hood);
+    helmet = createLatheHelmet('hood', SHARED_MATS.hoodDark);
+    helmet.scale.setScalar(scale * 1.05);
+    helmet.position.y = 0.06 * scale;
+    head.add(helmet);
+  } else if (type !== 'pitchfork' && type !== 'archer') {
+    helmet = createLatheHelmet('kettle', SHARED_MATS.darkSteel);
+    helmet.scale.setScalar(scale * 0.95);
+    helmet.position.y = 0.14 * scale;
+    helmet.visible = seed < 0.3;
+    helmet.rotation.y = seed * Math.PI * 2;
+    helmet.userData.layer = 'detail';
+    detailObjects.push(helmet);
+    head.add(helmet);
   }
   torso.add(head);
 
-  const armThick = (isSkeleton ? 0.045 : 0.075) * scale;
-  const makeArm = (xOff) => {
-    const arm = new THREE.Group();
-    arm.position.set(xOff * scale, 0.6 * scale, 0);
-    const seg = new THREE.Mesh(new THREE.CylinderGeometry(armThick, armThick * 0.82, 0.62 * scale, 6), limbMat);
-    seg.position.y = -0.28 * scale;
-    seg.castShadow = true;
-    arm.add(seg);
-    return arm;
-  };
-  const armL = makeArm(-0.34);
-  const armR = makeArm(0.34);
+  // Пакет 2.1: Сегментированные руки зомби
+  const armThick = (isSkeleton ? 0.044 : 0.072) * scale;
+  const armL = makeLimb(0.3 * scale, 0.28 * scale, armThick, skinMat);
+  armL.root.position.set(-0.34 * scale, 0.6 * scale, 0);
+  const armR = makeLimb(0.3 * scale, 0.28 * scale, armThick, skinMat);
+  armR.root.position.set(0.34 * scale, 0.6 * scale, 0);
 
   if (type === 'pitchfork') {
     const staff = new THREE.Mesh(new THREE.CylinderGeometry(0.028, 0.028, 1.85, 6), SHARED_MATS.wood);
-    staff.position.set(0, -0.52, -0.45);
+    staff.position.set(0, -0.24, -0.45);
     staff.rotation.x = Math.PI / 2;
     const prong = new THREE.Mesh(new THREE.BoxGeometry(0.28, 0.04, 0.3), SHARED_MATS.steel);
-    prong.position.set(0, -0.52, -1.35);
-    armR.add(staff, prong);
+    prong.position.set(0, -0.24, -1.35);
+    armR.joint.add(staff, prong);
   } else if (type === 'knight') {
     const sword = createWeaponModel('sword');
-    sword.position.set(0, -0.54 * scale, -0.05);
+    sword.position.set(0, -0.24 * scale, -0.05);
     sword.rotation.x = -Math.PI / 2.2;
-    armR.add(sword);
+    armR.joint.add(sword);
   } else if (type === 'archer') {
     const bow = new THREE.Mesh(new THREE.TorusGeometry(0.42, 0.032, 6, 12, Math.PI), SHARED_MATS.wood);
-    bow.position.set(0, -0.45, -0.25);
+    bow.position.set(0, -0.2, -0.25);
     bow.rotation.y = Math.PI / 2;
-    armL.add(bow);
+    armL.joint.add(bow);
   } else if (type === 'executioner') {
     const axe = createWeaponModel('axe');
     axe.scale.setScalar(1.65);
-    axe.position.set(0, -0.6 * scale, -0.1);
+    axe.position.set(0, -0.26 * scale, -0.1);
     axe.rotation.x = -Math.PI / 2.2;
-    armR.add(axe);
+    armR.joint.add(axe);
   }
-  torso.add(armL, armR);
+  torso.add(armL.root, armR.root);
 
-  const legThick = (isSkeleton ? 0.05 : 0.09) * scale;
-  const makeLeg = (xOff) => {
-    const hip = new THREE.Group();
-    hip.position.set(xOff * scale, 0.06 * scale, 0);
-    const thigh = new THREE.Mesh(new THREE.CylinderGeometry(legThick, legThick * 0.85, 0.36 * scale, 6), SHARED_MATS.hoodDark);
-    thigh.position.y = -0.18 * scale;
-    const knee = new THREE.Group();
-    knee.position.y = -0.36 * scale;
-    const shin = new THREE.Mesh(new THREE.CylinderGeometry(legThick * 0.85, legThick * 0.72, 0.36 * scale, 6), SHARED_MATS.boot);
-    shin.position.y = -0.18 * scale;
-    knee.add(shin);
-    hip.add(thigh, knee);
-    hip.userData.knee = knee;
-    return hip;
-  };
-  const legL = makeLeg(-0.15);
-  const legR = makeLeg(0.15);
-  root.add(legL, legR);
+  // Пакет 1.2: 12% шанс потери предплечья (5% у тяжёлых)
+  if (type === 'peasant' && Math.random() < 0.12) {
+    const limb = Math.random() < 0.5 ? armL : armR;
+    limb.lower.visible = false;
+    limb.joint.visible = false;
+  }
+
+  // Пакет 2.1: Сегментированные ноги зомби
+  const legThick = (isSkeleton ? 0.048 : 0.088) * scale;
+  const legL = makeLimb(0.36 * scale, 0.36 * scale, legThick, SHARED_MATS.hoodDark);
+  legL.root.position.set(-0.15 * scale, 0.06 * scale, 0);
+  legL.lower.material = SHARED_MATS.boot;
+  const legR = makeLimb(0.36 * scale, 0.36 * scale, legThick, SHARED_MATS.hoodDark);
+  legR.root.position.set(0.15 * scale, 0.06 * scale, 0);
+  legR.lower.material = SHARED_MATS.boot;
+  root.add(legL.root, legR.root);
 
   const hpBg = new THREE.Mesh(new THREE.PlaneGeometry(0.85 * scale, 0.1), new THREE.MeshBasicMaterial({ color: 0x161616, side: THREE.DoubleSide }));
   const hpFill = new THREE.Mesh(new THREE.PlaneGeometry(0.82 * scale, 0.07), new THREE.MeshBasicMaterial({ color: 0xd9362b, side: THREE.DoubleSide }));
@@ -443,42 +549,61 @@ export function createZombieMesh(type) {
 
   root.position.y = -0.22 * scale;
 
+  // Пакет 1.2: вариативность роста ±12% и наклона корпуса ±0.15 рад
+  const heightScale = 0.88 + seed * 0.24;
+  group.scale.setScalar(heightScale);
+  const baseLeanOffset = (seed - 0.5) * 0.3;
+
+  const flashMeshes = isSkeleton ? [skull] : [chest, skull, armL.upper, armR.upper];
+
   group.userData.rig = {
     root, torso, head, armL, armR, legL, legR, hpBar, hpFill,
+    eyeMat, eyes: [eyeL, eyeR], skinMat, helmet, skirt,
+    cape: skirt ? { bone: skirt, state: { angle: 0, vel: 0, ax: 0, velX: 0 } } : null,
+    flashMeshes, detailObjects, baseTorsoY, baseLeanOffset,
     isZombie: true, type, scale,
     walkPhase: Math.random() * Math.PI * 2,
     swingPhase: 0, swingActive: false,
-    hurtT: 0, flinchSign: 1,
+    flinch: null, flashState: null,
     prevX: null, prevZ: null,
     weights: { move: 0, run: 0 }
   };
   return group;
 }
 
-// WHY: 3-фазная кривая взмаха (anticipation -> impact -> recovery) даёт ощущение веса оружия как в Vermintide/Mordhau
 function evalSwingCurve(phase) {
   if (phase <= 0 || phase >= 1) return { pitch: 0, yaw: 0, torsoYaw: 0 };
   if (phase < 0.24) {
-    // Замах назад (anticipation)
     const t = phase / 0.24;
     const e = t * t;
     return { pitch: -0.55 * e, yaw: 0.45 * e, torsoYaw: 0.32 * e };
   }
   if (phase < 0.52) {
-    // Резкий удар (impact)
     const t = (phase - 0.24) / 0.28;
     const e = 1 - Math.pow(1 - t, 3);
     return { pitch: -0.55 + 2.25 * e, yaw: 0.45 - 1.35 * e, torsoYaw: 0.32 - 0.85 * e };
   }
-  // Возврат в стойку (recovery)
   const t = (phase - 0.52) / 0.48;
   const e = 1 - Math.pow(1 - t, 2);
   return { pitch: 1.7 * (1 - e), yaw: -0.9 * (1 - e), torsoYaw: -0.53 * (1 - e) };
 }
 
+// WHY: O(1) по костям, 0 аллокаций (new) в горячем цикле; поддерживает LOD-флаг state.lodSimple
 export function animateCharacter(mesh, state, dt, cameraPos = null, onStep = null) {
   const rig = mesh.userData.rig;
   if (!rig) return;
+
+  // Пакет 1.3: Hit-flash строго через dt без setTimeout
+  const fs = rig.flashState;
+  if (fs && fs.active) {
+    fs.t += dt;
+    if (fs.t >= fs.dur) {
+      fs.active = false;
+      for (let i = 0; i < rig.flashMeshes.length; i++) {
+        rig.flashMeshes[i].material = rig.skinMat;
+      }
+    }
+  }
 
   const px = mesh.position.x;
   const pz = mesh.position.z;
@@ -489,7 +614,6 @@ export function animateCharacter(mesh, state, dt, cameraPos = null, onStep = nul
   rig.prevX = px;
   rig.prevZ = pz;
 
-  // Экспоненциальный бленд весов состояний (frame-rate independent)
   const blend = (cur, target, rate) => cur + (target - cur) * (1 - Math.exp(-rate * dt));
   const isMoving = speed > 0.3 && state.lifeState !== 'downed';
   rig.weights.move = blend(rig.weights.move, isMoving ? 1 : 0, 10);
@@ -509,7 +633,6 @@ export function animateCharacter(mesh, state, dt, cameraPos = null, onStep = nul
     onStep(px, mesh.position.y, pz, speed > 6.8);
   }
 
-  // Продвижение 3-фазного взмаха с учётом «веса» оружия
   if (rig.swingActive) {
     const weightSpeed = rig.currentWeapon === 'axe' || rig.currentWeapon === 'mace' ? 1.85 : rig.isZombie ? 2.1 : 2.55;
     rig.swingPhase += dt * weightSpeed;
@@ -518,9 +641,7 @@ export function animateCharacter(mesh, state, dt, cameraPos = null, onStep = nul
       rig.swingActive = false;
     }
   }
-  if (rig.hurtT > 0) rig.hurtT = Math.max(0, rig.hurtT - dt * 4.5);
 
-  // Перекат (dodge roll)
   if (!rig.isZombie && state.rolling) {
     rig.rollAngle += dt * Math.PI * 5.6;
     rig.root.rotation.x = -rig.rollAngle;
@@ -530,39 +651,74 @@ export function animateCharacter(mesh, state, dt, cameraPos = null, onStep = nul
     rig.rollAngle = 0;
   }
 
+  // Пакет 3.2: Idle breathing + «задыхается» в downed
+  const nowSec = performance.now() * 0.001;
+  const isDowned = !rig.isZombie && state.lifeState === 'downed';
+  const breath = isDowned
+    ? Math.sin(nowSec * 0.56) * 0.008 + Math.sin(nowSec * 7.0) * 0.003
+    : Math.sin(nowSec * 1.4) * 0.008;
+  rig.torso.position.y = rig.baseTorsoY + breath;
+  rig.torso.scale.y = 1 + breath * 0.5;
+
   const baseRootY = -0.22 * (rig.scale || 1);
-  const bob = rig.weights.move * Math.abs(curSin) * 0.085 + (1 - rig.weights.move) * Math.sin(rig.walkPhase) * 0.018;
+  const bob = rig.weights.move * Math.abs(curSin) * 0.085;
   const downedW = rig.isZombie ? 0 : rig.weights.downed;
   rig.root.rotation.x = downedW * (Math.PI / 2.15);
   rig.root.position.y = THREE.MathUtils.lerp(baseRootY + bob, -0.58, downedW);
 
-  // Процедурный IK-шаг для ног: бедро + сгибание колена в фазе переноса (без «скольжения»)
-  const legAmp = (0.32 + rig.weights.run * 0.45) * rig.weights.move;
-  rig.legL.rotation.x = curSin * legAmp;
-  rig.legR.rotation.x = -curSin * legAmp;
-  if (rig.legL.userData.knee) {
-    rig.legL.userData.knee.rotation.x = Math.max(0, -curCos) * legAmp * 1.15;
-    rig.legR.userData.knee.rotation.x = Math.max(0, curCos) * legAmp * 1.15;
+  // Ноги + коленный сустав (Пакет 2.1)
+  const legAmp = (0.34 + rig.weights.run * 0.44) * rig.weights.move;
+  rig.legL.root.rotation.x = curSin * legAmp;
+  rig.legR.root.rotation.x = -curSin * legAmp;
+  if (!state.lodSimple) {
+    rig.legL.joint.rotation.x = isMoving ? Math.max(0, -curCos) * legAmp * 1.1 : Math.sin(rig.walkPhase) * 0.04;
+    rig.legR.joint.rotation.x = isMoving ? Math.max(0, curCos) * legAmp * 1.1 : -Math.sin(rig.walkPhase) * 0.04;
   }
 
-  // Наклон корпуса + направленный флинч при получении урона
-  const flinch = rig.hurtT * rig.hurtT;
-  const baseLean = rig.isZombie ? 0.24 : (rig.weights.move * (0.1 + rig.weights.run * 0.14));
-  rig.torso.rotation.x = baseLean - flinch * 0.42;
-  rig.torso.rotation.z = (rig.isZombie ? curSin * 0.11 * rig.weights.move : 0) + flinch * 0.28 * rig.flinchSign;
+  // Пакет 3.3: Слоистый направленный hit-reaction (front / back)
+  let flinchPitch = 0;
+  let headZ = 0;
+  const f = rig.flinch;
+  if (f && f.t < f.dur) {
+    f.t += dt;
+    const k = Math.max(0, 1 - f.t / f.dur);
+    const ease = k * k;
+    flinchPitch = (f.dir === 'back' ? -0.4 : 0.4) * ease * f.mag;
+    headZ = Math.sin(f.t * 48) * 0.22 * ease * f.mag;
+  }
+
+  const baseLean = (rig.isZombie ? 0.24 + (rig.baseLeanOffset || 0) : (rig.weights.move * (0.1 + rig.weights.run * 0.14)));
+  rig.torso.rotation.x = baseLean + flinchPitch;
+  rig.torso.rotation.z = rig.isZombie ? curSin * 0.11 * rig.weights.move : 0;
 
   if (state.stunned) {
-    rig.torso.rotation.z = Math.sin(performance.now() * 0.022) * 0.3;
-    rig.head.rotation.y = Math.sin(performance.now() * 0.018) * 0.45;
+    rig.torso.rotation.z = Math.sin(nowSec * 22) * 0.3;
+    rig.head.rotation.y = Math.sin(nowSec * 18) * 0.45;
+    rig.head.rotation.z = headZ;
   } else {
-    rig.head.rotation.y = -flinch * 0.35 * rig.flinchSign;
+    rig.head.rotation.y = 0;
+    rig.head.rotation.z = headZ;
+  }
+
+  // Пакет 3.1: Spring-анимация плаща / юбки (пропускается на дальнем LOD)
+  const lastYaw = mesh.userData._lastYaw ?? mesh.rotation.y;
+  let dyaw = mesh.rotation.y - lastYaw;
+  while (dyaw > Math.PI) dyaw -= Math.PI * 2;
+  while (dyaw < -Math.PI) dyaw += Math.PI * 2;
+  mesh.userData._lastYaw = mesh.rotation.y;
+  if (rig.cape && !state.lodSimple) {
+    animateCloth(rig.cape, dt, dyaw / Math.max(dt, 0.008));
   }
 
   const swing = evalSwingCurve(rig.swingPhase);
 
   if (rig.isZombie) {
-    rig.armL.rotation.x = 1.25 - curSin * 0.22 * rig.weights.move - swing.pitch * 0.35;
-    rig.armR.rotation.x = 1.25 + curSin * 0.22 * rig.weights.move - swing.pitch * 0.7;
+    rig.armL.root.rotation.x = 1.25 - curSin * 0.22 * rig.weights.move - swing.pitch * 0.35;
+    rig.armR.root.rotation.x = 1.25 + curSin * 0.22 * rig.weights.move - swing.pitch * 0.7;
+    if (!state.lodSimple) {
+      rig.armL.joint.rotation.x = isMoving ? curSin * 0.35 : 0.05 * curSin;
+      rig.armR.joint.rotation.x = rig.swingActive ? -0.9 * Math.sin(rig.swingPhase * Math.PI) : -curSin * 0.35;
+    }
     rig.torso.rotation.y = swing.torsoYaw * 0.6;
 
     if (rig.hpBar && state.hp !== undefined && state.maxHp) {
@@ -579,16 +735,15 @@ export function animateCharacter(mesh, state, dt, cameraPos = null, onStep = nul
     const drawW = rig.weights.draw;
     const blkW = rig.weights.block;
 
-    const baseArmRX = 0.28 + armSwing + swing.pitch;
-    const baseArmRZ = -0.08 + swing.yaw * 0.5;
-    rig.armR.rotation.x = THREE.MathUtils.lerp(baseArmRX, 1.45 - (state.drawing || 0) * 0.55, drawW);
-    rig.armR.rotation.z = THREE.MathUtils.lerp(baseArmRZ, -0.35, drawW);
+    rig.armR.root.rotation.x = THREE.MathUtils.lerp(0.28 + armSwing + swing.pitch, 1.45 - (state.drawing || 0) * 0.55, drawW);
+    rig.armR.root.rotation.z = THREE.MathUtils.lerp(-0.08 + swing.yaw * 0.5, -0.35, drawW);
+    rig.armR.joint.rotation.x = rig.swingActive ? -0.9 * Math.sin(rig.swingPhase * Math.PI) : (isMoving ? -curSin * 0.4 : 0.05 * curSin);
 
-    const idleArmLX = 0.15 - armSwing;
-    const blkArmLX = THREE.MathUtils.lerp(idleArmLX, 1.18, blkW);
+    const blkArmLX = THREE.MathUtils.lerp(0.15 - armSwing, 1.18, blkW);
     const blkArmLZ = THREE.MathUtils.lerp(0.08, 0.58, blkW);
-    rig.armL.rotation.x = THREE.MathUtils.lerp(blkArmLX, 1.48, drawW);
-    rig.armL.rotation.z = THREE.MathUtils.lerp(blkArmLZ, 0.18, drawW);
+    rig.armL.root.rotation.x = THREE.MathUtils.lerp(blkArmLX, 1.48, drawW);
+    rig.armL.root.rotation.z = THREE.MathUtils.lerp(blkArmLZ, 0.18, drawW);
+    rig.armL.joint.rotation.x = isMoving ? curSin * 0.4 : -0.05 * curSin;
     rig.torso.rotation.y = THREE.MathUtils.lerp(swing.torsoYaw, 0.38, drawW);
   }
 }
@@ -656,13 +811,11 @@ export function createFirstPersonRig() {
   shieldBoss.position.z = -0.04;
   leftHand.add(shield, shieldBoss);
 
-  // Лук от 1-го лица с натяжением и тремором
   const bowGroup = new THREE.Group();
   bowGroup.position.set(-0.26, -0.25, -0.56);
   const bowLimb = new THREE.Mesh(new THREE.TorusGeometry(0.33, 0.019, 6, 18, Math.PI * 1.04), SHARED_MATS.wood);
   bowLimb.rotation.set(0, Math.PI / 2, -Math.PI / 2);
 
-  // Живая тетива из 3 точек (верхнее плечо -> хвостовик -> нижнее плечо)
   const strGeo = new THREE.BufferGeometry().setFromPoints([
     new THREE.Vector3(0, 0.33, 0.02),
     new THREE.Vector3(0.04, 0.0, 0.08),
@@ -751,7 +904,6 @@ export function updateFirstPersonRig(fpRig, opts, dt) {
   }
 }
 
-// WHY: Ragdoll-lite для умерших зомби: даёт физическое падение + dissolve в частицы через 2 сек без нагрузки на серверный Rapier
 export class ZombieCorpseManager {
   constructor(scene, particles) {
     this.scene = scene;
@@ -889,7 +1041,6 @@ export class BloodDecalPool {
   }
 
   _applyRecord(i, rec) {
-    // WHY: Лужа крови плавно растекается первые 1.5 сек, затем темнеет (подсыхает) за 18 сек
     const spread = Math.min(1.25, 0.75 + rec.age * 0.35);
     const dry = Math.min(1, rec.age / 18.0);
     this.dummy.position.set(rec.x, 0.035, rec.z);
