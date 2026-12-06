@@ -181,12 +181,6 @@ export const CONFIG = {
       color: 0x5c2c38, weight: 0, hitMaterial: 'flesh', scale: 1.0, isSpecial: true,
       passiveSpeed: 0, berserkSpeed: 6.5, berserkDamage: 35, triggerRadius: 6.0, triggeredFadeS: 8.0
     },
-    smoker: {
-      name: 'Дым', hp: 400, speed: 3.5, damage: 8, meleeRange: 1.4, attackRange: 1.4,
-      attackCooldown: 1.4, armor: 0.05, radius: 0.44, height: 1.8, doorDmg: 8, score: 75,
-      color: 0x3a3a3a, weight: 0, hitMaterial: 'flesh', scale: 1.0, isSpecial: true,
-      tongueRange: 20.0, tongueDuration: 6.0, tongueDPS: 5, tonguePullSpeed: 8.0
-    },
     alchemist: {
       name: 'Чумной алхимик', hp: 85, speed: 3.4, damage: 12, acidDps: 14, attackRange: 16.0, preferredDist: 11.0,
       attackCooldown: 4.5, armor: 0.05, radius: 0.42, height: 1.78, doorDmg: 6, score: 38,
@@ -196,7 +190,7 @@ export const CONFIG = {
       name: 'Палач', hp: 900, speed: 2.8, damage: 55, meleeRange: 2.4, attackRange: 2.4, attackCooldown: 1.8,
       armor: 0.35, radius: 0.78, height: 2.55, doorDmg: 120, knockback: 8.0, score: 150,
       color: 0x3b1f1f, weight: 0, hitMaterial: 'metal', scale: 1.4, isSpecial: true,
-      rageHpThreshold: 0.3, rageSpeedMult: 1.5, rageDamageMult: 1.3,
+      rageHpThreshold: 0.3, rageSpeedMult: 1.8, rageDamageMult: 1.3,
       throwInterval: 6.0, throwDamage: 60, throwSpeed: 16, throwRange: 18
     }
   },
@@ -208,10 +202,6 @@ export const CONFIG = {
     monk: {
       maxActive: 1, spawnCooldownS: 120, firstSpawnAfterS: 60,
       hudName: 'ВЕДЬМА', hudColor: '#cc33ff', sound: 'witch_cry', minimapColor: '#cc33ff'
-    },
-    smoker: {
-      maxActive: 2, spawnCooldownS: 90, firstSpawnAfterS: 45,
-      hudName: 'ДЫМ', hudColor: '#8844ff', sound: 'smoker_cough', minimapColor: '#8844ff'
     }
   },
   DESTRUCTIBLES: {

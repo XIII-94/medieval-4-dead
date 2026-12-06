@@ -48,7 +48,7 @@ export class AIDirector {
 
   pickZombieType(segmentIndex) {
     const entries = Object.entries(CONFIG.ZOMBIES).filter(([key, zc]) => {
-      // WHY: SP-0: спец-зомби (executioner/monk/smoker) спавнятся только через _updateSpecialSpawns
+      // WHY: SP-0: спец-зомби (executioner/monk) спавнятся только через _updateSpecialSpawns
       if (zc.isSpecial || CONFIG.SPECIAL_ZOMBIES?.[key]) return false;
       return true;
     });
@@ -115,7 +115,7 @@ export class AIDirector {
       return;
     }
 
-    // SP-0.2: Контролируемый спавн спец-зомби (Tank / Witch / Smoker) раз в 0.5 с
+    // SP-0.2: Контролируемый спавн спец-зомби (Tank / Witch) раз в 0.5 с
     this._specialTickAccum += dt;
     if (this._specialTickAccum >= 0.5) {
       this._specialTickAccum = 0;

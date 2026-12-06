@@ -229,7 +229,6 @@ const ZOMBIE_EYE_COLORS = {
   archer: 0x22ffcc,
   spitter: 0x22ffcc,
   monk: 0xcc33ff,
-  smoker: 0x8844ff,
   alchemist: 0x55ff55,
   bomber: 0x88ff22,
   executioner: 0xff00aa
@@ -1003,12 +1002,6 @@ export function createZombieMesh(type) {
     const hair = new THREE.Mesh(new THREE.CylinderGeometry(0.14 * scale, 0.19 * scale, 0.55 * scale, 7), SHARED_MATS.hoodDark);
     hair.position.set(0, -0.04 * scale, 0.1 * scale);
     head.add(hair);
-  } else if (type === 'smoker') {
-    // WHY: SP-3: Smoker — сутулый тёмно-серый силуэт
-    torso.rotation.x = 0.28;
-    const collar = new THREE.Mesh(new THREE.CylinderGeometry(0.18 * scale, 0.22 * scale, 0.16 * scale, 7), SHARED_MATS.hoodDark);
-    collar.position.set(0, 0.66 * scale, 0);
-    torso.add(collar);
   } else if (type === 'alchemist') {
     helmet = createLatheHelmet('hood', SHARED_MATS.hoodDark);
     helmet.scale.setScalar(scale);

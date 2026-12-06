@@ -1057,33 +1057,6 @@ export class AudioSystem {
       osc.onended = () => { osc.disconnect(); g.disconnect(); };
       osc.start(now); osc.stop(now + 0.65);
       this._releaseVoice(v, 0.68);
-    } else if (kind === 'smoker_cough' || kind === 'smoker_pull') {
-      const src = this.ctx.createBufferSource();
-      src.buffer = this.noiseBuffer;
-      const f = this.ctx.createBiquadFilter(); f.type = 'lowpass'; f.frequency.value = 320;
-      const g = this.ctx.createGain();
-      g.gain.setValueAtTime(0.3, now); g.gain.exponentialRampToValueAtTime(0.001, now + 0.48);
-      src.connect(f); f.connect(g); g.connect(v.panner);
-      src.onended = () => { src.disconnect(); f.disconnect(); g.disconnect(); };
-      src.start(now); src.stop(now + 0.5);
-      const osc = this.ctx.createOscillator();
-      const og = this.ctx.createGain();
-      osc.type = 'sine'; osc.frequency.setValueAtTime(200 * jitter, now); osc.frequency.linearRampToValueAtTime(140, now + 0.45);
-      og.gain.setValueAtTime(0.18, now); og.gain.exponentialRampToValueAtTime(0.001, now + 0.46);
-      osc.connect(og); og.connect(v.panner);
-      osc.onended = () => { osc.disconnect(); og.disconnect(); };
-      osc.start(now); osc.stop(now + 0.48);
-      this._releaseVoice(v, 0.52);
-    } else if (kind === 'smoker_release') {
-      const src = this.ctx.createBufferSource();
-      src.buffer = this.noiseBuffer;
-      const f = this.ctx.createBiquadFilter(); f.type = 'highpass'; f.frequency.value = 1500;
-      const g = this.ctx.createGain();
-      g.gain.setValueAtTime(0.26, now); g.gain.exponentialRampToValueAtTime(0.001, now + 0.2);
-      src.connect(f); f.connect(g); g.connect(v.panner);
-      src.onended = () => { src.disconnect(); f.disconnect(); g.disconnect(); };
-      src.start(now); src.stop(now + 0.22);
-      this._releaseVoice(v, 0.25);
     } else if (kind === 'horn') {
       const osc = this.ctx.createOscillator();
       osc.type = 'sawtooth';
