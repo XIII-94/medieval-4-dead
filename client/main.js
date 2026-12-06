@@ -328,11 +328,24 @@ class GameClient {
       // Личный фонарь/факел на поясе игрока, чтобы вблизи всегда читались враги, двери и оружие
       this.playerLantern = new THREE.PointLight(0xffb266, 9.5, 18, 1.35);
       this.camera.add(this.playerLantern);
+      // WHY: Визуал удерживаемой бочки в 1-м лице (внизу экрана, с лёгким покачиванием при ходьбе)
+      this.heldPropPreview = new THREE.Group();
+      this.heldPropPreview.position.set(0, -0.46, -0.82);
+      this.heldPropPreview.visible = false;
+      const hpWood = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.26, 0.48, 10), this.mats.wood);
+      const hpPowder = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.24, 0.26, 0.48, 10),
+        new THREE.MeshStandardMaterial({ color: 0xa81c1c, roughness: 0.55, metalness: 0.2 })
+      );
+      hpPowder.visible = false;
+      this.heldPropPreview.add(hpWood, hpPowder);
+      this.heldPropPreview.userData = { wood: hpWood, powder: hpPowder };
+      this.camera.add(this.heldPropPreview);
       this.rimLight.position.set(-20, 18, 25);
       this.scene.add(this.rimLight, this.rimLight.target);
 
       for (let i = 0; i < CONFIG.GRAPHICS.MAX_ACTIVE_TORCH_LIGHTS; i++) {
-        const l = new THREE.PointLight(0xff8a32, 13, 17, 1.75);
+        const l = new THREE.PointLight(0xff8a32, 14, 10, 2.0);
         l.position.set(0, -100, 0);
         this.scene.add(l);
         this.torchLights.push(l);
@@ -590,115 +603,200 @@ class GameClient {
     for (const sp of this._splinters) { this.scene.remove(sp.mesh); sp.mesh.geometry.dispose(); }
     this._splinters = [];
 
-    const floorGeo = new THREE.PlaneGeometry(80, map.totalLength + 40, 12, 48);
+    this._buildWallsFromGrid(map);
+    this._buildRoomFloors(map);
+    this._buildRooms(map);
+    this._buildRoomDecor(map);
+    this._buildCeilings(map);
+    this._buildBridge(map);
+    this._buildEvac(map);
+
+    const instancedColliders = this.colliderMeshes.filter((m) => m.isInstancedMesh);
+    console.log('[IK] colliders:', this.colliderMeshes.length, '| floor isMesh:', Boolean(this.colliderMeshes[0]?.isMesh && !this.colliderMeshes[0]?.isInstancedMesh), '| InstancedMesh:', instancedColliders.length);
+    this._applyGarnish(map);
+  }
+
+  // WHY: L1.3: рендер всех стен из 30x30 сетки через InstancedMesh (<= 3 draw calls на ~250-350 стен) с сохранением IK raycast
+  _buildWallsFromGrid(map) {
+    const g = map.grid;
+    const fW = g ? g.cols * g.cellSize + 40 : 80;
+    const fH = g ? g.rows * g.cellSize + 40 : map.totalLength + 40;
+    const fCx = g ? g.originX + (g.cols * g.cellSize) * 0.5 : 0;
+    const fCz = g ? g.originZ + (g.rows * g.cellSize) * 0.5 : map.totalLength / 2;
+
+    const floorGeo = new THREE.PlaneGeometry(fW, fH, 16, 16);
     this._paintVertexDirt(floorGeo, { isFloor: true });
     const floor = new THREE.Mesh(floorGeo, this.mats.dirt);
     floor.rotation.x = -Math.PI / 2;
-    floor.position.set(0, 0, map.totalLength / 2);
+    floor.position.set(fCx, 0, fCz);
     floor.receiveShadow = true;
     this.scene.add(floor);
     this.colliderMeshes.push(floor);
 
-    // WHY: Группируем однотипные стены в InstancedMesh (при count >= 4), резко сокращая draw calls без потери raycast-коллизии
-    const wallGroups = new Map();
     const tmpMat = new THREE.Matrix4();
-    for (const w of map.walls) {
-      const kind = w.mat === 'tree' ? 'tree' : 'box';
-      const key = `${w.mat}|${w.sx}|${w.sy}|${w.sz}|${kind}`;
-      if (!wallGroups.has(key)) wallGroups.set(key, []);
-      wallGroups.get(key).push(w);
-    }
-
-    for (const group of wallGroups.values()) {
-      const sample = group[0];
-      const mat = sample.mat === 'tree' ? this.mats.tree : sample.mat === 'wood' ? this.mats.wood : this.mats.stone;
-      const geo = sample.mat === 'tree'
-        ? new THREE.CylinderGeometry(sample.sx * 0.35, sample.sx * 0.55, sample.sy, 7)
-        : new THREE.BoxGeometry(sample.sx, sample.sy, sample.sz);
-      if (sample.mat === 'stone' || sample.id?.startsWith('cwall_')) {
-        this._paintVertexDirt(geo, { sx: sample.sx, sy: sample.sy, sz: sample.sz });
+    if (g && g.tiles) {
+      const CELL = g.cellSize;
+      const WALL_H = map.wallHeight || 5.0;
+      const stoneCells = [];
+      const woodCells = [];
+      const bridgeWallCells = [];
+      const isNearFloor = (c, r) => {
+        for (let dr = -1; dr <= 1; dr++) {
+          for (let dc = -1; dc <= 1; dc++) {
+            const nc = c + dc, nr = r + dr;
+            if (nc >= 0 && nc < g.cols && nr >= 0 && nr < g.rows && g.tiles[nr * g.cols + nc] !== 0) return true;
+          }
+        }
+        return false;
+      };
+      for (let r = 0; r < g.rows; r++) {
+        for (let c = 0; c < g.cols; c++) {
+          if (g.tiles[r * g.cols + c] !== 0 || !isNearFloor(c, r)) continue;
+          const cx = g.originX + (c + 0.5) * CELL;
+          const cz = g.originZ + (r + 0.5) * CELL;
+          if (r >= 9 && r <= 13 && c >= 13 && c <= 21) bridgeWallCells.push({ cx, cz });
+          else if (r >= 8 && r < 18) woodCells.push({ cx, cz });
+          else stoneCells.push({ cx, cz });
+        }
       }
-
-      if (group.length >= 4) {
-        const inst = new THREE.InstancedMesh(geo, mat, group.length);
+      const emitInst = (cells, mat, h, paintStone) => {
+        if (cells.length === 0) return;
+        const geo = new THREE.BoxGeometry(CELL, h, CELL);
+        if (paintStone) this._paintVertexDirt(geo, { sx: CELL, sy: h, sz: CELL });
+        const inst = new THREE.InstancedMesh(geo, mat, cells.length);
         inst.castShadow = true;
         inst.receiveShadow = true;
-        for (let i = 0; i < group.length; i++) {
-          const w = group[i];
-          tmpMat.makeTranslation(w.x, w.y, w.z);
+        for (let i = 0; i < cells.length; i++) {
+          tmpMat.makeTranslation(cells[i].cx, h * 0.5, cells[i].cz);
           inst.setMatrixAt(i, tmpMat);
         }
         inst.instanceMatrix.needsUpdate = true;
         inst.instanceMatrix.setUsage(THREE.StaticDrawUsage);
         this.scene.add(inst);
         this.colliderMeshes.push(inst);
-      } else {
-        for (const w of group) {
-          const mesh = new THREE.Mesh(geo, mat);
-          mesh.position.set(w.x, w.y, w.z);
-          mesh.castShadow = true;
-          mesh.receiveShadow = true;
-          this.scene.add(mesh);
-          this.colliderMeshes.push(mesh);
+      };
+      emitInst(stoneCells, this.mats.stone, WALL_H, true);
+      emitInst(woodCells, this.mats.wood, WALL_H, false);
+      emitInst(bridgeWallCells, this.mats.stone, 1.4, true);
+      return;
+    }
+
+    // Фолбэк для старого формата map.walls
+    const wallGroups = new Map();
+    for (const w of map.walls) {
+      const key = `${w.mat}|${w.sx}|${w.sy}|${w.sz}`;
+      if (!wallGroups.has(key)) wallGroups.set(key, []);
+      wallGroups.get(key).push(w);
+    }
+    for (const group of wallGroups.values()) {
+      const sample = group[0];
+      const mat = sample.mat === 'wood' ? this.mats.wood : this.mats.stone;
+      const geo = new THREE.BoxGeometry(sample.sx, sample.sy, sample.sz);
+      if (sample.mat === 'stone') this._paintVertexDirt(geo, { sx: sample.sx, sy: sample.sy, sz: sample.sz });
+      const inst = new THREE.InstancedMesh(geo, mat, group.length);
+      inst.castShadow = true;
+      inst.receiveShadow = true;
+      for (let i = 0; i < group.length; i++) {
+        tmpMat.makeTranslation(group[i].x, group[i].y, group[i].z);
+        inst.setMatrixAt(i, tmpMat);
+      }
+      inst.instanceMatrix.needsUpdate = true;
+      this.scene.add(inst);
+      this.colliderMeshes.push(inst);
+    }
+  }
+
+  // WHY: Покрытие пола по биомам (каменные плиты в замке/safe, доски на мосту) через 2 InstancedMesh
+  _buildRoomFloors(map) {
+    if (!map.rooms) return;
+    const stoneRooms = map.rooms.filter((r) => r.type === 'safe' || r.biome === 'castle_port');
+    const woodRooms = map.rooms.filter((r) => r.type === 'bridge' || r.biome === 'bridge');
+    const emitFloor = (rooms, mat) => {
+      if (rooms.length === 0) return;
+      const geo = new THREE.BoxGeometry(1, 0.03, 1);
+      const inst = new THREE.InstancedMesh(geo, mat, rooms.length);
+      inst.receiveShadow = true;
+      const m = new THREE.Matrix4(), p = new THREE.Vector3(), q = new THREE.Quaternion(), s = new THREE.Vector3();
+      for (let i = 0; i < rooms.length; i++) {
+        const rm = rooms[i];
+        p.set(rm.centerX, 0.015, rm.centerZ);
+        s.set(rm.bounds.w, 1, rm.bounds.h);
+        m.compose(p, q, s);
+        inst.setMatrixAt(i, m);
+      }
+      inst.instanceMatrix.needsUpdate = true;
+      inst.instanceMatrix.setUsage(THREE.StaticDrawUsage);
+      this.scene.add(inst);
+      this.decorMeshes.push(inst);
+    };
+    emitFloor(stoneRooms, this.mats.stone);
+    emitFloor(woodRooms, this.mats.wood);
+  }
+
+  // WHY: Архитектурный декор комнат (балки под потолком, угловые колонны, знамёна) — +3 draw calls через InstancedMesh
+  _buildRoomDecor(map) {
+    if (!map.rooms) return;
+    const WALL_H = map.wallHeight || 5.0;
+    const beamMats = [];
+    const pillarMats = [];
+    const bannerMats = [];
+    const m = new THREE.Matrix4(), p = new THREE.Vector3(), q = new THREE.Quaternion(), s = new THREE.Vector3();
+
+    for (const rm of map.rooms) {
+      if (rm.type === 'corridor' || rm.type === 'bridge') continue;
+      // Потолочные балки в крытых комнатах
+      if (rm.type !== 'evac') {
+        const count = Math.max(1, Math.floor(rm.bounds.h / 4));
+        for (let i = 0; i < count; i++) {
+          const bz = rm.bounds.z1 + ((i + 0.5) / count) * rm.bounds.h;
+          p.set(rm.centerX, WALL_H - 0.14, bz);
+          s.set(rm.bounds.w, 1, 1);
+          m.compose(p, q, s);
+          beamMats.push(m.clone());
         }
       }
-
-      for (const w of group) {
-        if (w.mat === 'tree') {
-          // WHY: 3-ярусная крона ели вместо одного конуса придаёт лесу естественный силуэт
-          const tGrp = new THREE.Group();
-          const c1 = new THREE.Mesh(new THREE.ConeGeometry(2.6, 2.8, 8), this.mats.foliage);
-          c1.position.set(w.x, w.sy - 0.6, w.z);
-          const c2 = new THREE.Mesh(new THREE.ConeGeometry(2.05, 2.5, 8), this.mats.foliage);
-          c2.position.set(w.x, w.sy + 0.9, w.z); c2.rotation.y = 0.4;
-          const c3 = new THREE.Mesh(new THREE.ConeGeometry(1.35, 2.2, 8), this.mats.foliage);
-          c3.position.set(w.x, w.sy + 2.3, w.z); c3.rotation.y = 0.8;
-          c1.castShadow = c2.castShadow = c3.castShadow = true;
-          tGrp.add(c1, c2, c3);
-          this.scene.add(tGrp);
-          this.decorMeshes.push(tGrp);
-        } else if (w.id.startsWith('house_')) {
-          const roof = new THREE.Mesh(new THREE.ConeGeometry(Math.max(w.sx, w.sz) * 0.72, 2.9, 4), this.mats.roof);
-          roof.position.set(w.x, w.y + w.sy / 2 + 1.4, w.z);
-          roof.rotation.y = Math.PI / 4;
-          const winGrp = new THREE.Group();
-          const winX = w.x + (w.x > 0 ? -w.sx / 2 - 0.04 : w.sx / 2 + 0.04);
-          winGrp.position.set(winX, w.y + 0.4, w.z);
-          winGrp.rotation.y = w.x > 0 ? -Math.PI / 2 : Math.PI / 2;
-          const pane = new THREE.Mesh(new THREE.PlaneGeometry(1.05, 1.25), new THREE.MeshBasicMaterial({ color: 0xe89b3c }));
-          const barV = new THREE.Mesh(new THREE.BoxGeometry(0.08, 1.3, 0.06), this.mats.wood);
-          const barH = new THREE.Mesh(new THREE.BoxGeometry(1.1, 0.08, 0.06), this.mats.wood);
-          winGrp.add(pane, barV, barH);
-          this.scene.add(roof, winGrp);
-          this.decorMeshes.push(roof, winGrp);
-        } else if (w.id.startsWith('cwall_')) {
-          // WHY: Все зубцы одной крепостной стены собираем в единый InstancedMesh вместо отдельного Mesh на каждый зубец
-          const bxList = [];
-          for (let bx = -w.sx / 2 + 1; bx < w.sx / 2; bx += 2.2) bxList.push(bx);
-          if (bxList.length > 0) {
-            const mGeo = new THREE.BoxGeometry(1.1, 1.0, w.sz);
-            this._paintVertexDirt(mGeo, { sx: 1.1, sy: 1.0, sz: w.sz });
-            const mInst = new THREE.InstancedMesh(mGeo, this.mats.stone, bxList.length);
-            mInst.castShadow = true;
-            mInst.receiveShadow = true;
-            const instCol = new THREE.Color();
-            for (let i = 0; i < bxList.length; i++) {
-              tmpMat.makeTranslation(w.x + bxList[i], w.y + w.sy / 2 + 0.5, w.z);
-              mInst.setMatrixAt(i, tmpMat);
-              // WHY: E-2: индивидуальный оттенок на каждый зубец убирает визуальное «клонирование» InstancedMesh
-              const shade = 0.85 + (((i * 37 + Math.round(w.z)) % 15) / 100);
-              mInst.setColorAt(i, instCol.setRGB(shade, shade, shade));
-            }
-            mInst.instanceMatrix.needsUpdate = true;
-            mInst.instanceMatrix.setUsage(THREE.StaticDrawUsage);
-            if (mInst.instanceColor) mInst.instanceColor.needsUpdate = true;
-            this.scene.add(mInst);
-            this.decorMeshes.push(mInst);
-          }
+      // Угловые каменные колонны в крупных комнатах
+      if (rm.bounds.w >= 10 || rm.bounds.h >= 10) {
+        const corners = [
+          [rm.bounds.x1 + 0.4, rm.bounds.z1 + 0.4],
+          [rm.bounds.x2 - 0.4, rm.bounds.z1 + 0.4],
+          [rm.bounds.x1 + 0.4, rm.bounds.z2 - 0.4],
+          [rm.bounds.x2 - 0.4, rm.bounds.z2 - 0.4]
+        ];
+        for (const [cx, cz] of corners) {
+          p.set(cx, WALL_H * 0.5, cz);
+          s.set(1, 1, 1);
+          m.compose(p, q, s);
+          pillarMats.push(m.clone());
         }
+      }
+      // Знамёна на стенах замка и убежищ
+      if (rm.type === 'safe' || rm.biome === 'castle_port') {
+        p.set(rm.centerX, WALL_H * 0.62, rm.bounds.z1 + 0.16);
+        s.set(1, 1, 1);
+        m.compose(p, q, s);
+        bannerMats.push(m.clone());
       }
     }
 
+    const emitInst = (list, geo, mat) => {
+      if (list.length === 0) return;
+      const inst = new THREE.InstancedMesh(geo, mat, list.length);
+      inst.castShadow = true;
+      inst.receiveShadow = true;
+      for (let i = 0; i < list.length; i++) inst.setMatrixAt(i, list[i]);
+      inst.instanceMatrix.needsUpdate = true;
+      inst.instanceMatrix.setUsage(THREE.StaticDrawUsage);
+      this.scene.add(inst);
+      this.decorMeshes.push(inst);
+    };
+    emitInst(beamMats, new THREE.BoxGeometry(1, 0.24, 0.26), this.mats.wood);
+    emitInst(pillarMats, new THREE.BoxGeometry(0.46, WALL_H, 0.46), this.mats.stone);
+    emitInst(bannerMats, new THREE.BoxGeometry(0.75, 1.55, 0.08), new THREE.MeshStandardMaterial({ color: 0x7c1a1a, roughness: 0.85 }));
+  }
+
+  // WHY: L1/L3.4: двери, физические props, лут в safe rooms/branches (medkit, gold), факелы и наковальня кузницы
+  _buildRooms(map) {
     for (const d of map.doors) {
       const doorObj = createDoorMesh(d, this.mats);
       this.scene.add(doorObj);
@@ -706,12 +804,22 @@ class GameClient {
     }
 
     const powderMat = new THREE.MeshStandardMaterial({ color: 0xa81c1c, roughness: 0.55, metalness: 0.2 });
+    const medkitMat = new THREE.MeshStandardMaterial({ color: 0x2e9e4c, emissive: 0x0f3b1a, roughness: 0.45 });
+    const goldMat = new THREE.MeshStandardMaterial({ color: 0xffcf4d, emissive: 0x4a3300, metalness: 0.8, roughness: 0.25 });
+
     for (const p of map.props) {
-      const isBarrel = p.kind === 'barrel' || p.kind === 'powder_barrel';
-      const geo = isBarrel
-        ? new THREE.CylinderGeometry(p.sx * 0.45, p.sx * 0.48, p.sy, 10)
-        : new THREE.BoxGeometry(p.sx, p.sy, p.sz);
-      const mesh = new THREE.Mesh(geo, p.kind === 'powder_barrel' ? powderMat : this.mats.wood);
+      let mesh;
+      if (p.kind === 'medkit') {
+        mesh = new THREE.Mesh(new THREE.BoxGeometry(0.55, 0.36, 0.45), medkitMat);
+      } else if (p.kind === 'gold') {
+        mesh = new THREE.Mesh(new THREE.DodecahedronGeometry(0.28, 0), goldMat);
+      } else {
+        const isBarrel = p.kind === 'barrel' || p.kind === 'powder_barrel';
+        const geo = isBarrel
+          ? new THREE.CylinderGeometry(p.sx * 0.45, p.sx * 0.48, p.sy, 10)
+          : new THREE.BoxGeometry(p.sx, p.sy, p.sz);
+        mesh = new THREE.Mesh(geo, p.kind === 'powder_barrel' ? powderMat : this.mats.wood);
+      }
       mesh.position.set(p.x, p.y, p.z);
       mesh.castShadow = true;
       mesh.receiveShadow = true;
@@ -736,60 +844,97 @@ class GameClient {
       this.decorMeshes.push(crate);
     }
 
-    for (const inter of map.interactives) {
-      if (inter.kind === 'drawbridge') {
-        const bridge = new THREE.Mesh(new THREE.BoxGeometry(inter.sx, inter.sy, inter.sz), this.mats.wood);
-        bridge.position.set(inter.x, 3.8, inter.z);
-        bridge.rotation.x = Math.PI / 2.2;
-        this.scene.add(bridge);
-        this.drawbridgeMesh = { mesh: bridge, base: inter };
-
-        const lever = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.12, 1.25, 6), this.mats.metal);
-        lever.position.set(inter.leverX, 0.62, inter.leverZ);
-        this.scene.add(lever);
-        this.decorMeshes.push(lever);
-      } else if (inter.kind === 'safe_room_gate') {
-        const exitGate = new THREE.Mesh(new THREE.BoxGeometry(inter.sx, inter.sy, inter.sz), this.mats.metal);
-        exitGate.position.set(inter.x, inter.y, inter.exitZ);
-        const entryGate = new THREE.Mesh(new THREE.BoxGeometry(inter.sx, inter.sy, inter.sz), this.mats.metal);
-        entryGate.position.set(inter.x, 6.2, inter.z); // поднята, опускается за спиной команды
-        // Наковальня Кузницы с тлеющими углями внутри Safe Room
-        const anvil = new THREE.Mesh(new THREE.BoxGeometry(1.1, 0.85, 0.6), this.mats.metal);
-        anvil.position.set(3.2, 0.42, (inter.z + inter.exitZ) / 2);
-        const coals = new THREE.Mesh(new THREE.BoxGeometry(0.48, 0.08, 0.36), this.mats.fire);
-        coals.position.set(3.2, 0.88, (inter.z + inter.exitZ) / 2);
-        this.scene.add(exitGate, entryGate, anvil, coals);
+    // Кузница (наковальня + угли) внутри каждой safe room
+    if (map.rooms) {
+      for (const rm of map.rooms) {
+        if (rm.type !== 'safe') continue;
+        const anvil = new THREE.Mesh(new THREE.BoxGeometry(0.95, 0.78, 0.55), this.mats.metal);
+        anvil.position.set(rm.centerX, 0.39, rm.centerZ + 1.3);
+        const coals = new THREE.Mesh(new THREE.BoxGeometry(0.42, 0.08, 0.32), this.mats.fire);
+        coals.position.set(rm.centerX, 0.81, rm.centerZ + 1.3);
+        this.scene.add(anvil, coals);
         this.decorMeshes.push(anvil, coals);
-        this.safeGateMeshes.set(inter.id, { exitGate, entryGate, baseY: inter.y });
-      } else if (inter.kind === 'evac_horn') {
-        const horn = new THREE.Mesh(new THREE.ConeGeometry(0.5, 1.4, 8), this.mats.metal);
-        horn.position.set(inter.x, 1.1, inter.z);
-        this.scene.add(horn);
-        this.decorMeshes.push(horn);
       }
+    }
+  }
+
+  // WHY: L1.4: потолки над всеми закрытыми комнатами (1 InstancedMesh = 1 draw call), мост и evac оставляем под открытым небом
+  _buildCeilings(map) {
+    if (!map.rooms) return;
+    const indoorRooms = map.rooms.filter((r) => r.type !== 'bridge' && r.type !== 'evac');
+    if (indoorRooms.length === 0) return;
+    const WALL_H = map.wallHeight || 5.0;
+    const ceilGeo = new THREE.BoxGeometry(1, 0.24, 1);
+    const ceilMat = new THREE.MeshStandardMaterial({
+      map: this.mats.wood.map || null,
+      color: 0x3a2a1a,
+      roughness: 0.92,
+      metalness: 0.04
+    });
+    const inst = new THREE.InstancedMesh(ceilGeo, ceilMat, indoorRooms.length);
+    inst.receiveShadow = true;
+    const tmpM = new THREE.Matrix4();
+    const pos = new THREE.Vector3();
+    const quat = new THREE.Quaternion();
+    const scl = new THREE.Vector3();
+    for (let i = 0; i < indoorRooms.length; i++) {
+      const rm = indoorRooms[i];
+      pos.set(rm.centerX, WALL_H + 0.12, rm.centerZ);
+      scl.set(rm.bounds.w + 2.0, 1, rm.bounds.h + 2.0);
+      tmpM.compose(pos, quat, scl);
+      inst.setMatrixAt(i, tmpM);
+    }
+    inst.instanceMatrix.needsUpdate = true;
+    inst.instanceMatrix.setUsage(THREE.StaticDrawUsage);
+    this.scene.add(inst);
+    this.decorMeshes.push(inst);
+  }
+
+  // WHY: L1.5: прямой мост + drawbridge + река перпендикулярно оси моста
+  _buildBridge(map) {
+    for (const inter of map.interactives) {
+      if (inter.kind !== 'drawbridge') continue;
+      const bridge = new THREE.Mesh(new THREE.BoxGeometry(inter.sx, inter.sy, inter.sz), this.mats.wood);
+      bridge.position.set(inter.x, 3.8, inter.z);
+      bridge.rotation.x = Math.PI / 2.2;
+      this.scene.add(bridge);
+      this.drawbridgeMesh = { mesh: bridge, base: inter };
+
+      const lever = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.12, 1.25, 6), this.mats.metal);
+      lever.position.set(inter.leverX, 0.62, inter.leverZ);
+      this.scene.add(lever);
+      this.decorMeshes.push(lever);
     }
 
     const waterMat = new THREE.MeshStandardMaterial({ color: 0x0b1c2e, roughness: 0.12, metalness: 0.65 });
-    const bridgeSeg = map.segments[2];
-    if (bridgeSeg) {
-      const river = new THREE.Mesh(new THREE.PlaneGeometry(110, bridgeSeg.endZ - bridgeSeg.startZ), waterMat);
+    if (map.bridgeInfo) {
+      // Мост идёт вдоль X, значит река течёт перпендикулярно — вдоль Z
+      const river = new THREE.Mesh(new THREE.PlaneGeometry(map.bridgeInfo.w, 90), waterMat);
       river.rotation.x = -Math.PI / 2;
-      river.position.set(0, -0.35, (bridgeSeg.startZ + bridgeSeg.endZ) / 2);
+      river.position.set(map.bridgeInfo.x, -0.35, map.bridgeInfo.z);
       this.scene.add(river);
       this.decorMeshes.push(river);
     }
+  }
+
+  // WHY: L1: зона эвакуации, горн, море и корабль в конце графа
+  _buildEvac(map) {
+    for (const inter of map.interactives) {
+      if (inter.kind !== 'evac_horn') continue;
+      const horn = new THREE.Mesh(new THREE.ConeGeometry(0.5, 1.4, 8), this.mats.metal);
+      horn.position.set(inter.x, 1.1, inter.z);
+      this.scene.add(horn);
+      this.decorMeshes.push(horn);
+    }
     if (map.evacZone) {
-      const sea = new THREE.Mesh(new THREE.PlaneGeometry(140, 60), waterMat);
+      const waterMat = new THREE.MeshStandardMaterial({ color: 0x0b1c2e, roughness: 0.12, metalness: 0.65 });
+      const sea = new THREE.Mesh(new THREE.PlaneGeometry(90, 48), waterMat);
       sea.rotation.x = -Math.PI / 2;
-      sea.position.set(0, -0.15, map.evacZone.z + 24);
+      sea.position.set(map.evacZone.x, -0.15, map.evacZone.z + 20);
       const ship = createShipMesh(map.evacZone, this.mats);
       this.scene.add(sea, ship);
       this.decorMeshes.push(sea, ship);
     }
-
-    const instancedColliders = this.colliderMeshes.filter((m) => m.isInstancedMesh);
-    console.log('[IK] colliders:', this.colliderMeshes.length, '| floor isMesh:', Boolean(this.colliderMeshes[0]?.isMesh && !this.colliderMeshes[0]?.isInstancedMesh), '| InstancedMesh:', instancedColliders.length);
-    this._applyGarnish(map);
   }
 
   // WHY: Вершинный AO и пятна грязи на камне и полу убирают «стерильность» за 0 дополнительных draw calls
@@ -1186,6 +1331,14 @@ class GameClient {
       // T.3: синхронизация heldPropId, поиск ближайшего поднимаемого prop (<= 30 кг, <= 2 м) и #interact-hint
       this.heldPropId = me.heldPropId || null;
       this.input.heldPropId = this.heldPropId;
+      if (this.heldPropPreview) {
+        const heldPr = this.heldPropId ? snap.props?.find((q) => q.id === this.heldPropId) : null;
+        this.heldPropPreview.visible = !!(heldPr && this.cameraMode === 'first');
+        if (heldPr) {
+          this.heldPropPreview.userData.wood.visible = heldPr.kind !== 'powder_barrel';
+          this.heldPropPreview.userData.powder.visible = heldPr.kind === 'powder_barrel';
+        }
+      }
       let bestPropId = null;
       if (!this.heldPropId && me.state === 'alive' && snap.props) {
         let bestD2 = 4.0;
@@ -1206,6 +1359,11 @@ class GameClient {
           hintEl.classList.remove('hidden');
         } else if (bestPropId) {
           hintEl.textContent = '[E] Взять';
+          hintEl.classList.remove('hidden');
+        } else if (me.roomId && this.map?.rooms?.find((r) => r.id === me.roomId)?.type === 'safe') {
+          const allHumans = snap.players.filter((pl) => pl.state === 'alive' && !pl.isBot);
+          const allIn = allHumans.every((pl) => pl.roomId === me.roomId);
+          hintEl.textContent = allIn ? 'БЕЗОПАСНАЯ КОМНАТА · [E] Продолжить · [B] Кузница' : 'БЕЗОПАСНАЯ КОМНАТА · Ждём команду...';
           hintEl.classList.remove('hidden');
         } else {
           hintEl.classList.add('hidden');
@@ -1237,7 +1395,9 @@ class GameClient {
     this.particles.setAmbientType(zoneName === 'forest' ? 'leaf' : 'ash');
     const mInt = snap.evacActive ? 1.0 : snap.directorState === 'PEAK' ? 0.85 : snap.directorState === 'BUILDUP' ? 0.35 : 0.1;
     this.audio.setMusicIntensity(mInt);
-    const duckAmt = snap.evacActive ? 0.6 : snap.directorState === 'PEAK' ? 0.5 : (me && me.hp < me.maxHp * 0.35) ? 0.3 : 0;
+    const inSafeRoom = !!(me?.roomId && this.map?.rooms?.find((r) => r.id === me.roomId)?.type === 'safe');
+    // WHY: L5.3: в безопасной комнате приглушаем ветер и волков (0.8), давая ощутимую передышку
+    const duckAmt = inSafeRoom ? 0.8 : snap.evacActive ? 0.6 : snap.directorState === 'PEAK' ? 0.5 : (me && me.hp < me.maxHp * 0.35) ? 0.3 : 0;
     this.audio.setAmbienceDuck(duckAmt);
     document.getElementById('ping-display').textContent = `${this.net.pingMs} мс`;
     this._drawMinimap(snap, me);
@@ -1323,6 +1483,12 @@ class GameClient {
       this._showBanner(ev.title);
       this.feel.trigger('melee_heavy');
       this.audio.play3D('horn', this.net.localPos.x, 2, this.net.localPos.z);
+    } else if (ev.kind === 'safe_room_enter') {
+      this._showBanner('БЕЗОПАСНАЯ КОМНАТА · [E] Продолжить');
+      this.audio.setAmbienceDuck(0.8);
+    } else if (ev.kind === 'safe_room_exit') {
+      this._showBanner('ДВЕРЬ УБЕЖИЩА ОТКРЫТА!');
+      this.audio.setAmbienceDuck(0);
     } else if (ev.kind === 'checkpoint') {
       this._showBanner('ЧЕКПОИНТ! Безопасная комната');
     } else if (ev.kind === 'evac') {
@@ -1403,6 +1569,18 @@ class GameClient {
       this.particles.smoke(ev.x, ev.y + 0.8, ev.z, { count: 16, rise: 2.4 });
       this.particles.spark(ev.x, ev.y + 0.5, ev.z, { count: 26, color: 0xffaa33, speed: 9, life: 0.65 });
       this.feel.trigger('melee_heavy', { scale: 1.5 });
+    } else if (ev.kind === 'helmet_pop') {
+      const zm = this.zombieMeshes.get(ev.targetId);
+      if (zm?.userData?.rig?.helmet) zm.userData.rig.helmet.visible = false;
+      this.audio.playMeleeHit({ material: 'metal', weight: 0.9, x: ev.x, y: ev.y, z: ev.z });
+      this.particles.spark(ev.x, ev.y, ev.z, { count: 16, color: 0xdbeeff, speed: 7, life: 0.45 });
+      const helmMesh = new THREE.Mesh(new THREE.CylinderGeometry(0.16, 0.2, 0.24, 8), this.mats.metal);
+      helmMesh.position.set(ev.x, ev.y, ev.z);
+      this.scene.add(helmMesh);
+      this._splinters.push({
+        mesh: helmMesh, vx: (Math.random() - 0.5) * 6, vy: 4.5, vz: (Math.random() - 0.5) * 6,
+        rx: 9, rz: 7, age: 0
+      });
     } else if (ev.kind === 'ping') {
       this.audio.play3D('heal', ev.x, ev.y, ev.z);
       this.activePings.push({ x: ev.x, y: ev.y, z: ev.z, text: `⚑ ${ev.sender}: ${ev.label}`, exp: performance.now() + 6000 });
@@ -1413,7 +1591,19 @@ class GameClient {
         : 'Возрождение на последнем чекпоинте через 4 секунды...';
       const tbody = document.querySelector('#stats-table tbody');
       if (tbody && ev.stats) {
-        tbody.innerHTML = ev.stats.map((s) => `<tr><td>${s.name}</td><td>${s.kills}</td><td>${s.headshots}</td><td>${s.revives}</td><td>${s.bossDmg}</td></tr>`).join('');
+        const topKills = Math.max(1, ...ev.stats.map((x) => x.kills || 0));
+        const topHs = Math.max(1, ...ev.stats.map((x) => x.headshots || 0));
+        const topRev = Math.max(1, ...ev.stats.map((x) => x.revives || 0));
+        const topBoss = Math.max(1, ...ev.stats.map((x) => x.bossDmg || 0));
+        tbody.innerHTML = ev.stats.map((s) => {
+          const badges = [];
+          if (s.kills >= topKills && s.kills >= 5) badges.push('⚔ Мясник');
+          if (s.headshots >= topHs && s.headshots >= 3) badges.push('🎯 Снайпер');
+          if (s.revives >= topRev && s.revives >= 1) badges.push('✚ Спаситель');
+          if (s.bossDmg >= topBoss && s.bossDmg >= 150) badges.push('👑 Гроза Палача');
+          const title = badges.length ? ` <small style="color:#ffcf4d">[${badges.join(' · ')}]</small>` : '';
+          return `<tr><td>${s.name}${title}</td><td>${s.kills}</td><td>${s.headshots}</td><td>${s.revives}</td><td>${s.bossDmg}</td></tr>`;
+        }).join('');
       }
       document.getElementById('end-screen').classList.remove('hidden');
     }
@@ -1471,8 +1661,42 @@ class GameClient {
     const canvas = document.getElementById('minimap');
     const ctx = canvas.getContext('2d');
     ctx.clearRect(0, 0, 150, 150);
-    const scale = 1.9;
+    const scale = 2.0;
     const cx = 75, cy = 75;
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(cx, cy, 73, 0, Math.PI * 2);
+    ctx.clip();
+
+    // WHY: L5.1: отрисовка графа комнат и порталов (safe — зелёным, evac — золотым)
+    if (this.map.rooms) {
+      ctx.lineWidth = 1.2;
+      for (const room of this.map.rooms) {
+        const x1 = cx + (room.bounds.x1 - me.x) * scale;
+        const y1 = cy - (room.bounds.z2 - me.z) * scale;
+        const w = (room.bounds.x2 - room.bounds.x1) * scale;
+        const h = (room.bounds.z2 - room.bounds.z1) * scale;
+        ctx.fillStyle = room.type === 'safe' ? 'rgba(76, 194, 107, 0.24)'
+          : room.type === 'evac' ? 'rgba(255, 207, 77, 0.22)'
+          : room.type === 'bridge' ? 'rgba(77, 106, 136, 0.25)'
+          : 'rgba(90, 66, 43, 0.22)';
+        ctx.strokeStyle = room.type === 'safe' ? '#4cc26b'
+          : room.type === 'evac' ? '#ffcf4d'
+          : room.type === 'bridge' ? '#6c8eb2'
+          : '#5a422b';
+        ctx.fillRect(x1, y1, w, h);
+        ctx.strokeRect(x1, y1, w, h);
+      }
+    }
+    if (this.map.portals) {
+      ctx.fillStyle = '#d9b98b';
+      for (const pt of this.map.portals) {
+        const px = cx + (pt.x - me.x) * scale;
+        const py = cy - (pt.z - me.z) * scale;
+        ctx.fillRect(px - 1.5, py - 1.5, 3, 3);
+      }
+    }
 
     for (const z of snap.zombies) {
       const dx = (z.x - me.x) * scale;
@@ -1513,10 +1737,16 @@ class GameClient {
 
     if (this.map.evacZone) drawMarkerOrArrow(this.map.evacZone.x, this.map.evacZone.z, '#ffcf4d');
     for (const pg of this.activePings) drawMarkerOrArrow(pg.x, pg.z, '#4cc2ff');
+    ctx.restore();
   }
 
   // WHY: map.segments не содержит данных о наклоне, поэтому высоту пола для IK-ног вычисляем локально по сегментам и drawbridge.progress
   _getGroundY(z, bridgeProgress = 1) {
+    if (this.map?.bridgeInfo) {
+      const b = this.map.bridgeInfo.bounds;
+      if (z >= b.z1 && z <= b.z2) return bridgeProgress * 0.12;
+      return 0;
+    }
     const segs = this.map?.segments;
     if (!segs || segs.length < 4) return 0;
     const bridgeSeg = segs[2];
@@ -1638,7 +1868,10 @@ class GameClient {
         this.camera.position,
         isSelf ? (sx, sy, sz, isSprint) => {
           const segs = this.map?.segments || [];
-          const surf = sz < (segs[0]?.endZ || 110) ? 'dirt' : sz < (segs[1]?.endZ || 234) ? 'grass' : sz < (segs[2]?.endZ || 358) ? 'wood' : 'stone';
+          const rmAt = this.map?.rooms?.find((r) => r.type !== 'corridor' && sx >= r.bounds.x1 && sx <= r.bounds.x2 && sz >= r.bounds.z1 && sz <= r.bounds.z2);
+          const surf = rmAt
+            ? ((rmAt.type === 'safe' || rmAt.biome === 'castle_port') ? 'stone' : rmAt.biome === 'bridge' ? 'wood' : rmAt.biome === 'forest' ? 'grass' : 'dirt')
+            : (sz < (segs[0]?.endZ || 15) ? 'dirt' : sz < (segs[1]?.endZ || 32) ? 'grass' : sz < (segs[2]?.endZ || 42) ? 'wood' : 'stone');
           this.audio.playFootstep(sx, sy, sz, surf);
           // WHY: поверхностные частицы дают мгновенную смену «материала под ногами»
           if (isSprint || Math.random() < 0.5) {
@@ -1833,7 +2066,10 @@ class GameClient {
       activeF.add(f.id);
       let m = this.fireMeshes.get(f.id);
       if (!m) {
-        m = new THREE.Mesh(new THREE.CircleGeometry(f.r, 14), f.burning ? this.mats.fire : this.mats.oil);
+        const fMat = f.acid
+          ? new THREE.MeshBasicMaterial({ color: 0x38d842, transparent: true, opacity: 0.72, side: THREE.DoubleSide })
+          : f.burning ? this.mats.fire : this.mats.oil;
+        m = new THREE.Mesh(new THREE.CircleGeometry(f.r, 14), fMat);
         m.rotation.x = -Math.PI / 2;
         this.scene.add(m);
         this.fireMeshes.set(f.id, m);
@@ -1973,9 +2209,15 @@ class GameClient {
     const items = [];
     const px = this.net.localPos.x, pz = this.net.localPos.z;
 
+    // WHY: Кооперативные маркеры союзников сквозь стены (живой, схвачен монахом, лежит)
     for (const p of this.lastSnap.players) {
-      if (p.id !== this.net.selfId && p.state === 'downed') {
+      if (p.id === this.net.selfId || p.state === 'dead') continue;
+      if (p.state === 'downed') {
         items.push({ x: p.x, y: p.y + 1.4, z: p.z, text: `✚ ПОДНЯТЬ ${p.name}`, cls: 'downed' });
+      } else if (p.grabbedBy) {
+        items.push({ x: p.x, y: p.y + 1.6, z: p.z, text: `⚠ СХВАЧЕН ${p.name}!`, cls: 'downed' });
+      } else if (Math.hypot(p.x - px, p.z - pz) > 6) {
+        items.push({ x: p.x, y: p.y + 1.5, z: p.z, text: `● ${p.name}`, cls: '' });
       }
     }
     for (const inter of this.map.interactives) {

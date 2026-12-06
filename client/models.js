@@ -161,6 +161,7 @@ const ZOMBIE_EYE_COLORS = {
   archer: 0x22ffcc,
   spitter: 0x22ffcc,
   monk: 0xffff66,
+  alchemist: 0x55ff55,
   bomber: 0x88ff22,
   executioner: 0xff00aa
 };
@@ -933,6 +934,20 @@ export function createZombieMesh(type) {
     helmet.scale.setScalar(scale);
     helmet.position.y = 0.08 * scale;
     head.add(helmet);
+  } else if (type === 'alchemist') {
+    helmet = createLatheHelmet('hood', SHARED_MATS.hoodDark);
+    helmet.scale.setScalar(scale);
+    helmet.position.y = 0.08 * scale;
+    const beak = new THREE.Mesh(new THREE.ConeGeometry(0.045 * scale, 0.16 * scale, 5), SHARED_MATS.bone);
+    beak.rotation.x = -Math.PI / 2;
+    beak.position.set(0, 0.14 * scale, -0.2 * scale);
+    const flask = new THREE.Mesh(
+      new THREE.SphereGeometry(0.09 * scale, 8, 6),
+      new THREE.MeshStandardMaterial({ color: 0x38d842, emissive: 0x1a8822, emissiveIntensity: 0.7, roughness: 0.25 })
+    );
+    flask.position.set(0.24 * scale, 0.15 * scale, -0.1 * scale);
+    torso.add(flask);
+    head.add(helmet, beak);
   } else if (type === 'executioner') {
     helmet = createLatheHelmet('hood', SHARED_MATS.hoodDark);
     helmet.scale.setScalar(scale * 1.05);
@@ -1539,6 +1554,12 @@ export function applyFootIK(mesh, rig, raycaster, colliderMeshes, dt) {
 }
 
 export function createProjectileMesh(kind, mats = SHARED_MATS) {
+  if (kind === 'acid_flask') {
+    return new THREE.Mesh(
+      new THREE.SphereGeometry(0.14, 8, 6),
+      new THREE.MeshStandardMaterial({ color: 0x44ee44, emissive: 0x22aa22, emissiveIntensity: 0.85, roughness: 0.2 })
+    );
+  }
   if (kind === 'arrow' || kind === 'bow' || kind === 'fire_arrow' || kind === 'bone_arrow') {
     const g = new THREE.Group();
     const shaft = new THREE.Mesh(

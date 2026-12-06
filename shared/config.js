@@ -176,6 +176,11 @@ export const CONFIG = {
       grabBreakDmg: 35, dragSpeed: 4.2, attackRange: 1.8, attackCooldown: 1.2, armor: 0.05,
       radius: 0.44, height: 1.8, doorDmg: 8, score: 40, color: 0x5c2c38, weight: 6
     },
+    alchemist: {
+      name: 'Чумной алхимик', hp: 85, speed: 3.4, damage: 12, acidDps: 14, attackRange: 16.0, preferredDist: 11.0,
+      attackCooldown: 4.5, armor: 0.05, radius: 0.42, height: 1.78, doorDmg: 6, score: 38,
+      color: 0x3f8f45, weight: 8
+    },
     executioner: {
       name: 'Палач', hp: 650, speed: 3.4, damage: 38, attackRange: 2.8, attackCooldown: 1.65,
       armor: 0.35, radius: 0.78, height: 2.55, doorDmg: 120, knockback: 11.0, score: 150,
@@ -187,11 +192,14 @@ export const CONFIG = {
     barrel: { hp: 35, mass: 25, explosive: false },
     powder_barrel: { hp: 25, mass: 20, explosive: true, radius: 6.5, damage: 165 },
     crate: { hp: 45, mass: 35 },
-    fence: { hp: 55, mass: 0 }
+    fence: { hp: 55, mass: 0 },
+    medkit: { hp: 0, mass: 0 },
+    weapon_cache: { hp: 0, mass: 0 },
+    gold: { hp: 0, mass: 0 }
   },
   GRAPHICS: {
     MAX_DPR: 2,
-    MAX_ACTIVE_TORCH_LIGHTS: 8,
+    MAX_ACTIVE_TORCH_LIGHTS: 6,
     AUTO_DOWNGRADE_FPS: 38,
     BLOOD_DECAL_POOL: 180,
     PARTICLE_POOL: 420,

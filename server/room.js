@@ -153,7 +153,9 @@ export class GameRoom {
       this.interactives.set(inter.id, { ...inter });
     }
 
-    const spawnBaseZ = this.checkpointSegment === 0 ? 4.0 : this.map.segments[this.checkpointSegment].startZ + 4.0;
+    const cpSeg = this.map.segments[this.checkpointSegment];
+    const spawnBaseX = this.checkpointSegment === 0 ? (this.map.playerSpawns[0]?.x || 0) : (cpSeg?.spawnX ?? 0);
+    const spawnBaseZ = this.checkpointSegment === 0 ? (this.map.playerSpawns[0]?.z || 4.0) : (cpSeg?.spawnZ ?? (cpSeg.startZ + 4.0));
 
     let idx = 0;
     for (const p of this.players.values()) {
@@ -164,19 +166,31 @@ export class GameRoom {
       p.state = 'alive';
       p.reviveProg = 0;
       p.grabbedBy = null;
-      p.x = (idx - 1.5) * 2.0;
+      const sp = this.checkpointSegment === 0 ? this.map.playerSpawns[idx % this.map.playerSpawns.length] : null;
+      p.x = sp ? sp.x : spawnBaseX + ((idx % 2) - 0.5) * 1.6;
       p.y = CONFIG.PHYSICS.PLAYER_HALF_HEIGHT + CONFIG.PHYSICS.PLAYER_RADIUS;
-      p.z = spawnBaseZ;
+      p.z = sp ? sp.z : spawnBaseZ + (Math.floor(idx / 2) - 0.5) * 1.6;
       p.vel = { x: 0, y: 0, z: 0 };
       p.onGround = true;
       p.rangedDrawing = false;
       p.jumpAckSeq = 0;
       p.heldPropId = null;
+      p.roomId = this._roomAt(this.map, p.x, p.z) || 'start';
+      p._lastRoom = p.roomId;
+      p.segment = this.checkpointSegment;
       this.physics.createCharacterBody(
         p.id, 'player', p.x, p.y, p.z,
         CONFIG.PHYSICS.PLAYER_RADIUS, CONFIG.PHYSICS.PLAYER_HALF_HEIGHT
       );
       idx++;
+    }
+
+    // WHY: L1.6: спавним по 1-2 зомби-патруля в боковых тупиках (branch) для риска за лут
+    for (const sp of this.map.zombieSpawners) {
+      if (sp.patrol) {
+        this.spawnZombie('peasant', sp.x - 0.6, sp.y, sp.z);
+        this.spawnZombie('pitchfork', sp.x + 0.6, sp.y, sp.z);
+      }
     }
 
     for (const [id, p] of this.players.entries()) {
@@ -246,6 +260,7 @@ export class GameRoom {
     } else if (action.type === 'melee' && p.state === 'alive') this._performMelee(p, action.dir, !!action.heavy);
     else if (action.type === 'ranged') this._performRanged(p, action.origin, action.dir, action.clientTime, action.charge, action.spreadMult);
     else if (action.type === 'throw' && p.state === 'alive') this._performThrow(p, action.slot, action.origin, action.dir);
+    else if (action.type === 'exit_safe_room' && p.state === 'alive') this._exitSafeRoom(p);
     else if (action.type === 'medkit' && p.state === 'alive') this._useMedkit(p);
     else if (action.type === 'interact' && p.state === 'alive') this._performInteract(p);
     else if (action.type === 'ping') this.broadcastEvent({ kind: 'ping', sender: p.name, x: action.x, y: action.y, z: action.z, label: action.label || 'Метка' });
@@ -415,6 +430,32 @@ export class GameRoom {
       }
     }
 
+    // WHY: L3.4: подбор аптечки (+50 HP) и золота (+30) в safe room и боковых тупиках
+    for (const pr of this.physics.props.values()) {
+      if (!pr.alive || (pr.kind !== 'medkit' && pr.kind !== 'gold')) continue;
+      if (dist2D(p.x, p.z, pr.x, pr.z) < 2.4) {
+        pr.alive = false;
+        if (pr.kind === 'medkit') {
+          p.hp = Math.min(p.maxHp, p.hp + 50);
+          this.broadcastEvent({ kind: 'sound', sound: 'heal', x: pr.x, y: pr.y, z: pr.z });
+        } else {
+          p.gold = (p.gold || 0) + 30;
+          this.broadcastEvent({ kind: 'pickup', playerId: p.id, gold: 30, x: pr.x, y: pr.y, z: pr.z });
+        }
+        return;
+      }
+    }
+
+    // WHY: L3.3: нажатие [E] внутри safe room открывает выход, когда вся живая команда в комнате
+    const curRoom = this.map.rooms?.find((r) => r.id === p.roomId);
+    if (curRoom && curRoom.type === 'safe') {
+      const hasLockedDoor = [...this.physics.doors.values()].some((d) => d._safeRoomDoor && d.roomId === curRoom.id && d.locked);
+      if (hasLockedDoor) {
+        this._exitSafeRoom(p);
+        return;
+      }
+    }
+
     for (const cache of this.map.weaponCaches) {
       if (dist2D(p.x, p.z, cache.x, cache.z) < 2.8) {
         p.melee = cache.melee;
@@ -463,7 +504,7 @@ export class GameRoom {
         p.state = 'alive';
         p.hp = Math.round(p.maxHp * 0.6);
         const body = this.physics.bodies.get(p.id);
-        if (body) body.setTranslation({ x: 0, y: 1.4, z: seg.startZ + 2 }, true);
+        if (body) body.setTranslation({ x: seg.spawnX ?? 0, y: 1.4, z: seg.spawnZ ?? (seg.startZ + 2) }, true);
       } else {
         p.hp = Math.max(p.hp, Math.round(p.maxHp * CONFIG.SURVIVAL.CHECKPOINT_HEAL_RATIO));
         if (p.state === 'downed') p.state = 'alive';
@@ -474,7 +515,8 @@ export class GameRoom {
     // WHY: Убираем зомби, застрявших за воротами прошлого сегмента, чтобы они не забивали лимит AMBIENT_CAP и не оставляли лес пустым
     if (seg) {
       for (const [zid, z] of [...this.zombies.entries()]) {
-        if (z.z < seg.startZ - 6) {
+        const zRoom = this.map.rooms?.find((r) => r.id === z._currentRoom);
+        if (zRoom ? (zRoom.segment < this.checkpointSegment - 1) : (z.z < seg.startZ - 6)) {
           this.physics.removeBody(zid);
           this.zombies.delete(zid);
         }
@@ -482,10 +524,147 @@ export class GameRoom {
       this.director.state = 'BUILDUP';
       this.director.relaxTimer = 0;
       this.director.ambientTimer = 1.5;
-      this.director._spawnWave(this, seg.startZ + 8, this.checkpointSegment, 5);
+      // WHY: БАГ 1: спавним 5 зомби строго ЗА выходной дверью safe room (в nextRoom), а не в центре safe
+      const safeRoom = this.map.rooms?.find((r) => r.type === 'safe' && r.checkpointIndex === this.checkpointSegment);
+      if (safeRoom && safeRoom.doors.length > 0) {
+        const resolveBeyond = (door) => {
+          const r1 = this.map.rooms.find((r) => r.id === door.toRoomId);
+          if (!r1) return null;
+          if (r1.type !== 'corridor') return r1;
+          const other = r1.doors.find((d) => d.toRoomId !== safeRoom.id);
+          return other ? this.map.rooms.find((r) => r.id === other.toRoomId) : r1;
+        };
+        const exitDoor = safeRoom.doors.find((d) => {
+          const pt = this.map.portals?.find((p) => p.id === d.portalId);
+          return pt && pt.from === safeRoom.id;
+        }) || safeRoom.doors[safeRoom.doors.length - 1];
+        const nextRoom = exitDoor ? resolveBeyond(exitDoor) : null;
+        if (exitDoor && nextRoom && nextRoom.type !== 'safe') {
+          const dirX = nextRoom.centerX - safeRoom.centerX;
+          const dirZ = nextRoom.centerZ - safeRoom.centerZ;
+          const len = Math.hypot(dirX, dirZ) || 1;
+          const nx = dirX / len, nz = dirZ / len;
+          const budget = Math.min(5, CONFIG.DIRECTOR.MAX_ACTIVE_ZOMBIES - this.zombies.size);
+          for (let i = 0; i < budget; i++) {
+            const offset = 2.5 + Math.random() * 1.5;
+            const side = (Math.random() - 0.5) * 2.4;
+            const sx = nextRoom.type === 'corridor' ? nextRoom.centerX : exitDoor.x + nx * offset + (-nz) * side;
+            const sz = nextRoom.type === 'corridor' ? nextRoom.centerZ : exitDoor.z + nz * offset + nx * side;
+            const zType = this.director.pickZombieType(this.checkpointSegment);
+            this.spawnZombie(zType, sx, 1.1, sz);
+          }
+        }
+      } else {
+        this.director._spawnWave(this, seg.startZ + 8, this.checkpointSegment, 5);
+      }
     }
     this.broadcastEvent({ kind: 'checkpoint', segment: this.checkpointSegment });
     this.io.to(this.code).emit(MSG.CHAT_BROADCAST, { sender: 'СИСТЕМА', text: 'Чекпоинт достигнут! Боезапас и здоровье пополнены.' });
+  }
+
+  // WHY: L2.1: определение комнаты по мировым координатам (сначала bounds, затем клетки коридоров)
+  _roomAt(map, x, z) {
+    if (!map?.rooms) return null;
+    // WHY: БАГ 3: сначала проверяем обычные комнаты по bounds, затем коридоры по точным клеткам (для L-образных коридоров)
+    for (const room of map.rooms) {
+      if (room.type === 'corridor') continue;
+      if (x >= room.bounds.x1 && x <= room.bounds.x2 && z >= room.bounds.z1 && z <= room.bounds.z2) {
+        return room.id;
+      }
+    }
+    if (map.grid) {
+      const c = Math.floor((x - map.grid.originX) / map.grid.cellSize);
+      const r = Math.floor((z - map.grid.originZ) / map.grid.cellSize);
+      for (const room of map.rooms) {
+        if (room.type === 'corridor' && room.cells?.some((cell) => cell.c === c && cell.r === r)) return room.id;
+      }
+    }
+    for (const room of map.rooms) {
+      if (room.type === 'corridor' && x >= room.bounds.x1 && x <= room.bounds.x2 && z >= room.bounds.z1 && z <= room.bounds.z2) {
+        return room.id;
+      }
+    }
+    // Фолбэк: ближайшая комната в радиусе 3 м (порог двери)
+    let bestId = null, bestD = 3.2;
+    for (const room of map.rooms) {
+      const cx = Math.max(room.bounds.x1, Math.min(room.bounds.x2, x));
+      const cz = Math.max(room.bounds.z1, Math.min(room.bounds.z2, z));
+      const d = Math.hypot(x - cx, z - cz);
+      if (d < bestD) { bestD = d; bestId = room.id; }
+    }
+    return bestId;
+  }
+
+  // WHY: L2.2/L2.4: BFS по портал-графу комнат с исключением safe rooms (зомби не заходят в убежища)
+  _findPath(map, fromRoomId, toRoomId, allowSafe = false) {
+    if (!map?.rooms || !fromRoomId || !toRoomId) return null;
+    const targetRoom = map.rooms.find((r) => r.id === toRoomId);
+    if (!targetRoom || (!allowSafe && targetRoom.type === 'safe')) return null;
+    if (fromRoomId === toRoomId) return [fromRoomId];
+
+    const queue = [[fromRoomId]];
+    const visited = new Set([fromRoomId]);
+    while (queue.length > 0) {
+      const path = queue.shift();
+      const last = path[path.length - 1];
+      const room = map.rooms.find((r) => r.id === last);
+      if (!room) continue;
+      for (const door of room.doors) {
+        if (visited.has(door.toRoomId)) continue;
+        const nextRoom = map.rooms.find((r) => r.id === door.toRoomId);
+        if (!nextRoom || (!allowSafe && nextRoom.type === 'safe')) continue;
+        visited.add(door.toRoomId);
+        const newPath = [...path, door.toRoomId];
+        if (door.toRoomId === toRoomId) return newPath;
+        queue.push(newPath);
+      }
+    }
+    return null;
+  }
+
+  // WHY: L3.3: выход из safe room — открываем дверь и спавним мини-волну 3-5 зомби за порогом
+  _exitSafeRoom(player) {
+    const room = this.map.rooms?.find((r) => r.id === player.roomId);
+    if (!room || room.type !== 'safe') return;
+    const alivePlayers = [...this.players.values()].filter((pl) => pl.state === 'alive' && !pl.isBot);
+    const allInside = alivePlayers.every((pl) => pl.roomId === room.id);
+    if (!allInside) {
+      this.io.to(this.code).emit(MSG.CHAT_BROADCAST, { sender: 'СИСТЕМА', text: 'Дождитесь остальных игроков в безопасной комнате!' });
+      return;
+    }
+
+    let exitDoor = null;
+    for (const d of this.physics.doors.values()) {
+      if (d._safeRoomDoor && d.roomId === room.id) {
+        this.physics.setDoorLocked(d.id, false, true);
+        if (d.isSafeExit) exitDoor = d;
+      }
+    }
+    this.broadcastEvent({ kind: 'safe_room_exit', roomId: room.id });
+    this.io.to(this.code).emit(MSG.CHAT_BROADCAST, { sender: 'СИСТЕМА', text: 'Дверь убежища открыта! Вперёд!' });
+
+    // Спавним мини-волну 3-5 зомби в следующей комнате за выходной дверью
+    const exitPortal = room.doors.find((dr) => {
+      const nr = this.map.rooms.find((r) => r.id === dr.toRoomId);
+      return nr && (nr.segment >= room.segment) && nr.type !== 'safe';
+    }) || room.doors[room.doors.length - 1];
+    if (exitPortal) {
+      const nextRoom = this.map.rooms.find((r) => r.id === exitPortal.toRoomId);
+      const sx = nextRoom ? nextRoom.centerX : (exitDoor ? exitDoor.baseX : room.centerX);
+      const sz = nextRoom ? nextRoom.centerZ : (exitDoor ? exitDoor.baseZ : room.centerZ);
+      const count = Math.min(4, CONFIG.DIRECTOR.MAX_ACTIVE_ZOMBIES - this.zombies.size);
+      for (let i = 0; i < count; i++) {
+        const zType = this.director.pickZombieType(room.segment ?? 0);
+        this.spawnZombie(zType, sx + (Math.random() - 0.5) * 3, 1.1, sz + (Math.random() - 0.5) * 3);
+      }
+    }
+  }
+
+  getSegmentAtPos(x, z) {
+    const rId = this._roomAt(this.map, x, z);
+    const rm = rId ? this.map.rooms?.find((r) => r.id === rId) : null;
+    if (rm && typeof rm.segment === 'number') return rm.segment;
+    return this.getSegmentAtZ(z);
   }
 
   _buyUpgrade(p, upgradeId) {
@@ -540,7 +719,9 @@ export class GameRoom {
     if (player.heldPropId || player.state !== 'alive') return;
     if (player.rangedDrawing || player.blocking || player.rolling) return;
     const pr = this.physics.props.get(propId);
-    if (!pr || !pr.alive) return;
+    if (!pr || !pr.alive || !pr.body) return;
+    // WHY: Опционально B: лут-пропы берутся только через interact, не через метание (Пакет T)
+    if (pr.kind === 'medkit' || pr.kind === 'gold' || pr.kind === 'gold_pile' || pr.kind === 'weapon_cache') return;
     const cfg = CONFIG.DESTRUCTIBLES[pr.kind];
     if (!cfg || !cfg.mass || cfg.mass > 30) return;
 
@@ -629,11 +810,18 @@ export class GameRoom {
     this.zombies.set(id, {
       id, type, x, y, z, yaw: 0, hp: Math.round(cfg.hp * (CONFIG.DIFFICULTIES[this.difficulty]?.hpMult || 1)), maxHp: Math.round(cfg.hp * (CONFIG.DIFFICULTIES[this.difficulty]?.hpMult || 1)), radius: cfg.radius,
       state: 'chase', attackCd: 0, specialCd: 2.0, windup: 0, steerDir: (Math.random() > 0.5 ? 1 : -1),
-      burning: 0, stunned: 0, grabbingPlayerId: null, targetId: null
+      burning: 0, stunned: 0, grabbingPlayerId: null, targetId: null,
+      _currentRoom: this._roomAt(this.map, x, z) || 'start', _path: null, _pathT: 0
     });
   }
 
   _damageZombie(z, dmg, attackerId, knockback = null, headshot = false) {
+    // WHY: Сбиваемый шлем рыцаря при хедшоте или тяжёлом ударе (>= 45) снижает его броню и даёт тактильный отклик
+    if (z.type === 'knight' && !z.helmetLost && (headshot || dmg >= 45)) {
+      z.helmetLost = true;
+      this.broadcastEvent({ kind: 'helmet_pop', targetId: z.id, x: z.x, y: z.y + 1.5, z: z.z });
+    }
+    if (z.type === 'knight' && z.helmetLost) dmg = Math.round(dmg * 1.25);
     z.hp -= dmg;
     const att = attackerId ? this.players.get(attackerId) : null;
     if (att) {
@@ -1014,6 +1202,33 @@ export class GameRoom {
     // B.4: идущий игрок (> 1 м/с) толкает ближайшие динамические бочки и ящики
     this.physics.pushNearbyProps(p.x, p.z, p.vel.x, p.vel.z);
 
+    // WHY: L3.1: отслеживаем текущую комнату игрока и автоматически закрываем дверь при входе в safe room
+    const pRoomId = this._roomAt(this.map, p.x, p.z);
+    if (pRoomId) {
+      p.roomId = pRoomId;
+      const room = this.map.rooms?.find((r) => r.id === pRoomId);
+      if (room) {
+        p.segment = room.segment ?? p.segment;
+        if (room.type === 'safe' && p._lastRoom !== room.id) {
+          p._lastRoom = room.id;
+          if (!room._entered) {
+            room._entered = true;
+            for (const d of this.physics.doors.values()) {
+              if (d._safeRoomDoor && d.roomId === room.id) {
+                this.physics.setDoorLocked(d.id, true, false);
+              }
+            }
+            this.broadcastEvent({ kind: 'safe_room_enter', roomId: room.id });
+            if (typeof room.checkpointIndex === 'number') {
+              this._activateCheckpoint(room.checkpointIndex);
+            }
+          }
+        } else if (p._lastRoom !== room.id) {
+          p._lastRoom = room.id;
+        }
+      }
+    }
+
     // WHY: T.2: держим prop в 1.2 м перед взглядом игрока (-sin/-cos), не протыкая стены
     if (p.heldPropId) {
       const pr = this.physics.props.get(p.heldPropId);
@@ -1064,10 +1279,30 @@ export class GameRoom {
 
     const target = downed || (nearestZ && minD < 8 ? nearestZ : leader);
     if (target) {
-      const dx = target.x - bot.x;
-      const dz = target.z - bot.z;
+      // WHY: Боты-союзники используют тот же BFS портал-граф (с allowSafe=true), чтобы не застревать в комнатах и коридорах
+      let gx = target.x, gz = target.z;
+      if (this.map.rooms) {
+        const bRoom = this._roomAt(this.map, bot.x, bot.z);
+        const tRoom = this._roomAt(this.map, target.x, target.z);
+        if (bRoom && tRoom && bRoom !== tRoom) {
+          if (!bot._path || this.serverTime - (bot._pathT || 0) > 0.5) {
+            bot._path = this._findPath(this.map, bRoom, tRoom, true);
+            bot._pathT = this.serverTime;
+          }
+          if (bot._path && bot._path.length >= 2) {
+            const curR = this.map.rooms.find((r) => r.id === bRoom);
+            const portal = curR?.doors.find((dr) => dr.toRoomId === bot._path[1]);
+            if (portal) {
+              gx = portal.x; gz = portal.z;
+              if (Math.hypot(gx - bot.x, gz - bot.z) < 1.5) bot._path.shift();
+            }
+          }
+        }
+      }
+      const dx = gx - bot.x;
+      const dz = gz - bot.z;
       const d = Math.hypot(dx, dz);
-      if (d > (downed ? 1.5 : 3.2)) {
+      if (d > (downed ? 1.5 : 2.6)) {
         bot.input.yaw = Math.atan2(-dx, -dz);
         bot.input.moveZ = 1;
       }
@@ -1126,6 +1361,36 @@ export class GameRoom {
           return;
         }
       }
+    }
+
+    // WHY: Узнаваемые аудио-телеграфы особых заражённых (колокол монаха, тяжёлые шаги Палача)
+    z._cueCd = Math.max(0, (z._cueCd || 0) - dt);
+    if (z.type === 'monk' && dist < 24 && z._cueCd <= 0) {
+      z._cueCd = 6.5;
+      this.broadcastEvent({ kind: 'sound', sound: 'monk_chant', x: z.x, y: z.y, z: z.z });
+    } else if (z.type === 'executioner' && dist < 26 && z._cueCd <= 0) {
+      z._cueCd = 2.4;
+      this.broadcastEvent({ kind: 'sound', sound: 'boss_step', x: z.x, y: z.y, z: z.z });
+    }
+
+    if (z.type === 'alchemist') {
+      if (dist <= cfg.attackRange && z.attackCd <= 0) {
+        const los = this.physics.raycastStatic({ x: z.x, y: z.y + 0.9, z: z.z }, { x: nx, y: 0, z: nz }, dist - 0.6, rb);
+        if (!los || los.meta.type === 'player') {
+          z.attackCd = cfg.attackCooldown;
+          const id = `proj_${this.nextEntityId++}`;
+          const speed = Math.min(18, Math.max(10, dist * 1.15));
+          this.projectiles.set(id, {
+            id, kind: 'acid_flask', ownerId: z.id, fromZombie: true, isThrowable: true, acid: true,
+            x: z.x, y: z.y + 1.1, z: z.z, vx: nx * speed, vy: 5.5, vz: nz * speed,
+            gravity: 12.0, damage: cfg.damage, ttl: 3.0
+          });
+          this.broadcastEvent({ kind: 'sound', sound: 'throw', x: z.x, y: z.y, z: z.z });
+        }
+      }
+      const moveSign = dist > cfg.preferredDist ? 1 : dist < 7 ? -0.6 : 0;
+      rb.setLinvel({ x: nx * cfg.speed * moveSign, y: rb.linvel().y, z: nz * cfg.speed * moveSign }, true);
+      return;
     }
 
     if (z.type === 'archer') {
@@ -1213,16 +1478,72 @@ export class GameRoom {
         }
       }
 
-      let moveX = nx + sepX;
-      let moveZ = nz + sepZ;
-      const ahead = this.physics.raycastStatic({ x: z.x, y: z.y + 0.4, z: z.z }, { x: nx, y: 0, z: nz }, z.radius + 1.15, rb);
+      // WHY: L2.3/L2.4: навигация по портал-графу комнат (BFS, кеш 0.5 с) и запрет входа в safe rooms
+      let goalX = target.x, goalZ = target.z;
+      if (this.map.rooms) {
+        const zRoomId = this._roomAt(this.map, z.x, z.z) || z._currentRoom;
+        const tRoomId = this._roomAt(this.map, target.x, target.z);
+        if (zRoomId) z._currentRoom = zRoomId;
+        const tRoom = tRoomId ? this.map.rooms.find((r) => r.id === tRoomId) : null;
+
+        if (tRoom && tRoom.type === 'safe') {
+          // Игрок в безопасной комнате — зомби топчется снаружи и не заходит
+          rb.setLinvel({ x: rb.linvel().x * 0.85, y: rb.linvel().y, z: rb.linvel().z * 0.85 }, true);
+          return;
+        }
+
+        if (zRoomId && tRoomId && zRoomId !== tRoomId) {
+          if (!z._path || this.serverTime - (z._pathT || 0) > 0.5) {
+            z._path = this._findPath(this.map, zRoomId, tRoomId);
+            z._pathT = this.serverTime;
+          }
+          if (z._path && z._path.length >= 2) {
+            const nextRoomId = z._path[1];
+            const curR = this.map.rooms.find((r) => r.id === zRoomId);
+            const portal = curR?.doors.find((d) => d.toRoomId === nextRoomId);
+            if (portal) {
+              goalX = portal.x;
+              goalZ = portal.z;
+              if (Math.hypot(goalX - z.x, goalZ - z.z) < 1.5) {
+                z._currentRoom = nextRoomId;
+                z._path.shift();
+              }
+            } else {
+              z._path = null;
+            }
+          }
+        }
+      }
+
+      const gdx = goalX - z.x, gdz = goalZ - z.z;
+      const gDist = Math.hypot(gdx, gdz) || 1;
+      const gnx = gdx / gDist, gnz = gdz / gDist;
+
+      let moveX = gnx + sepX;
+      let moveZ = gnz + sepZ;
+      const ahead = this.physics.raycastStatic({ x: z.x, y: z.y + 0.4, z: z.z }, { x: gnx, y: 0, z: gnz }, z.radius + 1.15, rb);
       if (ahead && ahead.meta.type === 'wall') {
-        moveX += -nz * z.steerDir * 1.8;
-        moveZ += nx * z.steerDir * 1.8;
+        moveX += -gnz * z.steerDir * 1.8;
+        moveZ += gnx * z.steerDir * 1.8;
       }
       const mLen = Math.hypot(moveX, moveZ) || 1;
       z.yaw = Math.atan2(-(moveX / mLen), -(moveZ / mLen));
       rb.setLinvel({ x: (moveX / mLen) * speed, y: rb.linvel().y, z: (moveZ / mLen) * speed }, true);
+
+      // WHY: L2.5: страховка от застревания в стене — мягко выталкиваем зомби к центру текущей комнаты
+      if (this.map.grid && z._currentRoom) {
+        const gc = Math.floor((z.x - this.map.grid.originX) / this.map.grid.cellSize);
+        const gr = Math.floor((z.z - this.map.grid.originZ) / this.map.grid.cellSize);
+        const inG = gc >= 0 && gc < this.map.grid.cols && gr >= 0 && gr < this.map.grid.rows;
+        if (!inG || this.map.grid.tiles[gr * this.map.grid.cols + gc] === 0) {
+          const curRoom = this.map.rooms.find((r) => r.id === z._currentRoom);
+          if (curRoom) {
+            const pdx = curRoom.centerX - z.x, pdz = curRoom.centerZ - z.z;
+            const pd = Math.hypot(pdx, pdz) || 1;
+            rb.setTranslation({ x: z.x + (pdx / pd) * 0.12, y: z.y, z: z.z + (pdz / pd) * 0.12 }, true);
+          }
+        }
+      }
     }
   }
 
@@ -1298,6 +1619,12 @@ export class GameRoom {
   }
 
   _resolveAreaImpact(pr) {
+    if (pr.acid) {
+      const fid = `fire_${this.nextEntityId++}`;
+      this.fires.set(fid, { id: fid, x: pr.x, y: 0.08, z: pr.z, r: 3.0, burning: false, acid: true, ttl: 7.5, tickAccum: 0 });
+      this.broadcastEvent({ kind: 'sound', sound: 'alchemist_throw', x: pr.x, y: pr.y, z: pr.z });
+      return;
+    }
     if (pr.oil) {
       const fid = `fire_${this.nextEntityId++}`;
       this.fires.set(fid, { id: fid, x: pr.x, y: 0.08, z: pr.z, r: CONFIG.SURVIVAL.OIL_RADIUS, burning: false, ttl: 25.0 });
@@ -1334,7 +1661,17 @@ export class GameRoom {
   _updateFires(dt) {
     for (const [id, f] of this.fires.entries()) {
       f.ttl -= dt;
-      if (f.burning) {
+      if (f.acid) {
+        f.tickAccum = (f.tickAccum || 0) + dt;
+        if (f.tickAccum >= 0.6) {
+          f.tickAccum -= 0.6;
+          for (const pl of this.players.values()) {
+            if (pl.state === 'alive' && dist2D(f.x, f.z, pl.x, pl.z) <= f.r) {
+              this._damagePlayer(pl, 8);
+            }
+          }
+        }
+      } else if (f.burning) {
         for (const z of this.zombies.values()) {
           if (dist2D(f.x, f.z, z.x, z.z) <= f.r) {
             z.burning = Math.max(z.burning, 2.0);
@@ -1398,7 +1735,7 @@ export class GameRoom {
         hp: Math.ceil(p.hp), maxHp: p.maxHp, stam: Math.round(p.stamina),
         state: p.state, reviveProg: +p.reviveProg.toFixed(2),
         melee: p.melee, ranged: p.ranged, ammo: p.ammo, cons: p.cons,
-        ackSeq: p.ackSeq, blocking: p.blocking, rolling: p.rolling, grabbedBy: p.grabbedBy, gold: p.gold, heldPropId: p.heldPropId || null,
+        ackSeq: p.ackSeq, blocking: p.blocking, rolling: p.rolling, grabbedBy: p.grabbedBy, gold: p.gold, heldPropId: p.heldPropId || null, roomId: p.roomId || null,
         vx: Math.round((p.vel?.x || 0) * 100) / 100,
         vy: Math.round((p.vel?.y || 0) * 100) / 100,
         vz: Math.round((p.vel?.z || 0) * 100) / 100,
@@ -1414,10 +1751,13 @@ export class GameRoom {
       })),
       doors: [...this.physics.doors.values()].map((d) => ({
         id: d.id, hp: Math.ceil(d.hp), maxHp: d.maxHp, stage: d.stage,
-        angle: +d.angle.toFixed(2), alive: d.alive
+        angle: +d.angle.toFixed(2), alive: d.alive, locked: !!d.locked
       })),
       props: [...this.physics.props.values()].map((pr) => {
         if (!pr.alive) return { id: pr.id, alive: false };
+        if (!pr.body) {
+          return { id: pr.id, kind: pr.kind, alive: true, x: pr.x, y: pr.y, z: pr.z, qx: 0, qy: 0, qz: 0, qw: 1 };
+        }
         const pos = pr.body.translation();
         const rot = pr.body.rotation();
         return {
@@ -1432,7 +1772,7 @@ export class GameRoom {
         vx: +pr.vx.toFixed(1), vy: +pr.vy.toFixed(1), vz: +pr.vz.toFixed(1)
       })),
       fires: [...this.fires.values()].map((f) => ({
-        id: f.id, x: +f.x.toFixed(2), y: f.y, z: +f.z.toFixed(2), r: f.r, burning: f.burning
+        id: f.id, x: +f.x.toFixed(2), y: f.y, z: +f.z.toFixed(2), r: f.r, burning: f.burning, acid: !!f.acid
       })),
       interactives: [...this.interactives.values()].map((i) => ({
         id: i.id, kind: i.kind, state: i.state, progress: +i.progress.toFixed(2)

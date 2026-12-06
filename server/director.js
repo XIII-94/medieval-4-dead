@@ -1,10 +1,29 @@
 import { CONFIG } from '../shared/config.js';
 import { createRNG } from '../shared/rng.js';
 
+// WHY: L4.1: базовая интенсивность спавна по типу комнаты (safe = 0, evac = 1.0)
+const ROOM_INTENSITY = {
+  safe: 0.0,
+  normal: 0.5,
+  branch: 0.3,
+  corridor: 0.4,
+  bridge: 0.65,
+  evac: 1.0
+};
+
+// WHY: L4.3: ритм L4D — циклическая смена фаз по таймеру вместо монотонного потока
+const DIRECTOR_PHASES = {
+  IDLE:    { duration: 30, mult: 0.2, next: 'BUILDUP' },
+  BUILDUP: { duration: 10, mult: 0.5, next: 'PEAK' },
+  PEAK:    { duration: 15, mult: 1.5, next: 'RECOVER' },
+  RECOVER: { duration: 20, mult: 0.1, next: 'IDLE' }
+};
+
 export class AIDirector {
   constructor(seed) {
     this.rng = createRNG(`${seed}_director`);
-    this.state = 'BUILDUP';
+    this.state = 'IDLE';
+    this.phaseTimer = 12; // первый цикл короче, чтобы игра быстро ожила
     this.intensity = 15;
     this.noise = 0;
     this.timeSinceDamage = 0;
@@ -38,6 +57,34 @@ export class AIDirector {
     return 'peasant';
   }
 
+  // WHY: БАГ 2: проверяем не только угол взгляда (dot), но и прямую видимость (LOS raycast) — стена скрывает точку спавна
+  _isInAnyPlayerSight(alivePlayers, sx, sz, room = null) {
+    for (const pl of alivePlayers) {
+      if (pl.state !== 'alive') continue;
+      const dx = sx - pl.x;
+      const dz = sz - pl.z;
+      const d = Math.hypot(dx, dz);
+      if (d > 25.0) continue;
+      if (d < 4.0) return true;
+      const fx = -Math.sin(pl.yaw);
+      const fz = -Math.cos(pl.yaw);
+      const dot = (dx * fx + dz * fz) / d;
+      if (dot < 0.5) continue;
+      if (room?.physics?.raycastStatic) {
+        const pBody = room.physics.bodies.get(pl.id) || null;
+        const wallHit = room.physics.raycastStatic(
+          { x: pl.x, y: (pl.y || 1.1) + 0.5, z: pl.z },
+          { x: dx / d, y: 0, z: dz / d },
+          d - 0.5,
+          pBody
+        );
+        if (wallHit && wallHit.t < d - 0.5) continue;
+      }
+      return true;
+    }
+    return false;
+  }
+
   update(dt, room) {
     this.timeSinceDamage += dt;
     this.noise = Math.max(0, this.noise - CONFIG.DIRECTOR.NOISE_DECAY_PER_SEC * dt);
@@ -46,8 +93,10 @@ export class AIDirector {
     if (alivePlayers.length === 0) return;
 
     const avgHp = alivePlayers.reduce((s, p) => s + p.hp / p.maxHp, 0) / alivePlayers.length;
-    const leadZ = Math.max(...alivePlayers.map((p) => p.z));
-    const currentSeg = room.getSegmentAtZ(leadZ);
+    const leadPlayer = alivePlayers.reduce((a, b) => ((b.segment || 0) >= (a.segment || 0) ? b : a), alivePlayers[0]);
+    const currentSeg = room.getSegmentAtPos ? room.getSegmentAtPos(leadPlayer.x, leadPlayer.z) : room.getSegmentAtZ(leadPlayer.z);
+    const pRoomId = room._roomAt ? room._roomAt(room.map, leadPlayer.x, leadPlayer.z) : null;
+    const pRoom = pRoomId ? room.map.rooms?.find((r) => r.id === pRoomId) : null;
 
     if (this.timeSinceDamage > 12 && avgHp > 0.65) {
       this.intensity = Math.max(0, this.intensity - dt * 2.8);
@@ -57,48 +106,114 @@ export class AIDirector {
       this.intensity = Math.max(10, this.intensity - dt * 1.2);
     }
 
+    // Если все живые игроки в safe room — директор молчит
+    if (pRoom && pRoom.type === 'safe' && alivePlayers.every((p) => room._roomAt?.(room.map, p.x, p.z) === pRoom.id)) {
+      return;
+    }
+
+    // Босс Палач появляется один раз на сегментах 2+
     if (currentSeg >= 2 && !this.bossSpawnedSegments.has(currentSeg)) {
       this.bossSpawnedSegments.add(currentSeg);
-      const sp = this._findSpawnPoint(room, leadZ, currentSeg);
+      const sp = this._findRoomSpawnPoint(room, leadPlayer, alivePlayers) || this._findSpawnPoint(room, leadPlayer.z, currentSeg);
       if (sp) {
         room.spawnZombie('executioner', sp.x, sp.y, sp.z);
         room.broadcastEvent({ kind: 'horde', title: 'ПАЛАЧ ВЫШЕЛ НА ОХОТУ!', boss: true });
       }
     }
 
-    if (this.state === 'RELAX') {
-      this.relaxTimer -= dt;
-      if (this.relaxTimer <= 0 && this.intensity < 45) {
-        this.state = 'BUILDUP';
+    // L4.3: Таймерный цикл IDLE -> BUILDUP -> PEAK -> RECOVER -> IDLE
+    const phaseCfg = DIRECTOR_PHASES[this.state] || DIRECTOR_PHASES.IDLE;
+    this.phaseTimer -= dt;
+    if (room.evacActive && this.state !== 'PEAK' && this.phaseTimer > 6) {
+      this.phaseTimer = 6;
+    }
+
+    const noiseTrigger = this.noise >= CONFIG.DIRECTOR.NOISE_HORDE_THRESHOLD;
+    if (this.phaseTimer <= 0 || noiseTrigger) {
+      const nextState = noiseTrigger ? 'PEAK' : phaseCfg.next;
+      this.state = nextState;
+      this.phaseTimer = (DIRECTOR_PHASES[nextState]?.duration || 15) * (room.evacActive ? 0.6 : 1.0);
+      if (nextState === 'PEAK') {
+        this.noise = 0;
+        const count = Math.round(
+          Math.max(10, Math.min(15, CONFIG.DIRECTOR.HORDE_SIZE_BASE * (0.85 + alivePlayers.length * 0.2))) * (avgHp > 0.5 ? 1.1 : 0.85)
+        );
+        this._spawnRoomWave(room, leadPlayer, alivePlayers, currentSeg, count);
+        room.broadcastEvent({ kind: 'horde', title: 'ОРДА ПРИБЛИЖАЕТСЯ!', boss: false });
       }
-      return;
     }
 
-    this.hordeTimer -= dt;
-    if (room.evacActive && this.hordeTimer > 14) this.hordeTimer = 14;
-
-    if (this.hordeTimer <= 0 || this.noise >= CONFIG.DIRECTOR.NOISE_HORDE_THRESHOLD) {
-      this.state = 'PEAK';
-      this.noise = 0;
-      const count = Math.round(
-        CONFIG.DIRECTOR.HORDE_SIZE_BASE * (0.75 + alivePlayers.length * 0.25) * (avgHp > 0.5 ? 1.15 : 0.85)
-      );
-      this._spawnWave(room, leadZ, currentSeg, count);
-      room.broadcastEvent({ kind: 'horde', title: 'ОРДА ПРИБЛИЖАЕТСЯ!', boss: false });
-      this.hordeTimer = this.rng.range(CONFIG.DIRECTOR.HORDE_MIN_INTERVAL, CONFIG.DIRECTOR.HORDE_MAX_INTERVAL);
-      this.state = 'RELAX';
-      this.relaxTimer = room.evacActive ? 8 : 18;
-      return;
-    }
+    // L4.1: Спавн у дверей комнаты пропорционально интенсивности комнаты и фазы
+    const roomIntensity = pRoom ? (ROOM_INTENSITY[pRoom.type] ?? 0.5) : 0.5;
+    if (roomIntensity <= 0) return;
 
     this.ambientTimer -= dt;
+    const effMult = phaseCfg.mult * roomIntensity;
     if (this.ambientTimer <= 0 && room.zombies.size < CONFIG.DIRECTOR.AMBIENT_CAP) {
-      this.ambientTimer = this.rng.range(4.5, 8.0);
-      this._spawnWave(room, leadZ, currentSeg, this.rng.int(2, 4));
+      this.ambientTimer = Math.max(2.2, this.rng.range(4.0, 7.5) / Math.max(0.25, effMult));
+      const n = this.state === 'PEAK' ? this.rng.int(3, 5) : this.rng.int(1, 3);
+      this._spawnRoomWave(room, leadPlayer, alivePlayers, currentSeg, n);
     }
   }
 
+  _spawnRoomWave(room, leadPlayer, alivePlayers, segmentIndex, count) {
+    const budget = Math.min(count, CONFIG.DIRECTOR.MAX_ACTIVE_ZOMBIES - room.zombies.size);
+    for (let i = 0; i < budget; i++) {
+      let sp = this._findRoomSpawnPoint(room, leadPlayer, alivePlayers);
+      if (!sp) {
+        // WHY: БАГ 2: крайний fallback на evac-комнату, чтобы директор никогда не замолкал навсегда
+        const evacRoom = room.map.rooms?.find((r) => r.type === 'evac');
+        sp = evacRoom
+          ? { x: evacRoom.centerX + this.rng.range(-3, 3), y: 1.1, z: evacRoom.centerZ + this.rng.range(-3, 3) }
+          : this._findSpawnPoint(room, leadPlayer.z, segmentIndex);
+      }
+      if (!sp) continue;
+      const type = this.pickZombieType(segmentIndex);
+      room.spawnZombie(type, sp.x + this.rng.range(-1.2, 1.2), sp.y, sp.z + this.rng.range(-1.2, 1.2));
+    }
+  }
+
+  _findRoomSpawnPoint(room, player, alivePlayers) {
+    if (!room.map.rooms || !room._roomAt) return null;
+    const pRoomId = room._roomAt(room.map, player.x, player.z);
+    const pRoom = room.map.rooms.find((r) => r.id === pRoomId);
+    if (!pRoom || pRoom.type === 'safe') return null;
+
+    // 1. Собираем соседние не-safe комнаты (проходя через коридоры при необходимости) вне прямой видимости
+    const candidates = [];
+    const fallbackNeighbors = [];
+    for (const d of pRoom.doors) {
+      let neighbor = room.map.rooms.find((r) => r.id === d.toRoomId);
+      if (!neighbor || neighbor.type === 'safe') continue;
+      if (neighbor.type === 'corridor') {
+        const beyondDoor = neighbor.doors.find((bd) => bd.toRoomId !== pRoom.id);
+        const beyondRoom = beyondDoor ? room.map.rooms.find((r) => r.id === beyondDoor.toRoomId) : null;
+        if (beyondRoom && beyondRoom.type !== 'safe') neighbor = beyondRoom;
+      }
+      if (neighbor.type === 'safe') continue;
+      fallbackNeighbors.push({ x: neighbor.centerX, y: 1.1, z: neighbor.centerZ, roomId: neighbor.id });
+      const sx = d.x + (neighbor.centerX - d.x) * 0.45;
+      const sz = d.z + (neighbor.centerZ - d.z) * 0.45;
+      if (!this._isInAnyPlayerSight(alivePlayers, sx, sz, room)) {
+        candidates.push({ x: sx, y: 1.1, z: sz, roomId: neighbor.id });
+      }
+      if (!this._isInAnyPlayerSight(alivePlayers, neighbor.centerX, neighbor.centerZ, room)) {
+        candidates.push({ x: neighbor.centerX, y: 1.1, z: neighbor.centerZ, roomId: neighbor.id });
+      }
+    }
+    if (candidates.length > 0) return this.rng.pick(candidates);
+    // 2. WHY: БАГ 2: fallback при 4 игроках в 4 стороны — спавн в соседней комнате за дверью (L4D-канон)
+    if (fallbackNeighbors.length > 0) return this.rng.pick(fallbackNeighbors);
+    return null;
+  }
+
   _spawnWave(room, leadZ, segmentIndex, count) {
+    const alivePlayers = [...room.players.values()].filter((p) => p.state !== 'dead');
+    const lead = alivePlayers[0];
+    if (lead && room.map.rooms) {
+      this._spawnRoomWave(room, lead, alivePlayers, segmentIndex, count);
+      return;
+    }
     const budget = Math.min(count, CONFIG.DIRECTOR.MAX_ACTIVE_ZOMBIES - room.zombies.size);
     for (let i = 0; i < budget; i++) {
       const sp = this._findSpawnPoint(room, leadZ, segmentIndex);
@@ -111,10 +226,11 @@ export class AIDirector {
   _findSpawnPoint(room, leadZ, segmentIndex) {
     const candidates = room.map.zombieSpawners.filter((s) => {
       const dz = Math.abs(s.z - leadZ);
-      return dz >= CONFIG.DIRECTOR.SPAWN_MIN_DIST && dz <= CONFIG.DIRECTOR.SPAWN_MAX_DIST + 12;
+      return dz >= 8 && dz <= CONFIG.DIRECTOR.SPAWN_MAX_DIST + 12;
     });
     if (candidates.length > 0) return this.rng.pick(candidates);
-    const z = Math.min(room.map.totalLength - 18, leadZ + 24);
+    if (room.map.zombieSpawners.length > 0) return this.rng.pick(room.map.zombieSpawners);
+    const z = Math.min(room.map.totalLength - 8, leadZ + 14);
     const x = this.rng.range(-5, 5);
     return { x, y: 1.1, z, segment: segmentIndex };
   }

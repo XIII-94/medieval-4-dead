@@ -772,6 +772,47 @@ export class AudioSystem {
       src.onended = () => { src.disconnect(); f.disconnect(); g.disconnect(); };
       src.start(now); src.stop(now + 0.46);
       this._releaseVoice(v, 0.48);
+    } else if (kind === 'monk_chant') {
+      // WHY: Узнаваемый далёкий аудио-телеграф монаха (глухой колокол + мрачная квинта)
+      const osc1 = this.ctx.createOscillator();
+      const osc2 = this.ctx.createOscillator();
+      const g = this.ctx.createGain();
+      osc1.type = 'triangle'; osc2.type = 'sine';
+      osc1.frequency.setValueAtTime(165 * jitter, now);
+      osc2.frequency.setValueAtTime(247.5 * jitter, now);
+      g.gain.setValueAtTime(0.01, now);
+      g.gain.linearRampToValueAtTime(0.24, now + 0.12);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 1.15);
+      osc1.connect(g); osc2.connect(g); g.connect(v.panner);
+      osc1.onended = () => { osc1.disconnect(); osc2.disconnect(); g.disconnect(); };
+      osc1.start(now); osc2.start(now); osc1.stop(now + 1.2); osc2.stop(now + 1.2);
+      this._releaseVoice(v, 1.25);
+    } else if (kind === 'boss_step') {
+      // WHY: Тяжёлый саб-бас шаг Палача читается сквозь стены комнат
+      const osc = this.ctx.createOscillator();
+      const g = this.ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(78 * jitter, now);
+      osc.frequency.exponentialRampToValueAtTime(32, now + 0.28);
+      g.gain.setValueAtTime(0.42, now);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 0.32);
+      osc.connect(g); g.connect(v.panner);
+      osc.onended = () => { osc.disconnect(); g.disconnect(); };
+      osc.start(now); osc.stop(now + 0.34);
+      this._releaseVoice(v, 0.36);
+    } else if (kind === 'alchemist_throw') {
+      // WHY: Разбитая склянка + шипение кислоты Чумного алхимика
+      const src = this.ctx.createBufferSource();
+      src.buffer = this.noiseBuffer;
+      const f = this.ctx.createBiquadFilter();
+      f.type = 'highpass'; f.frequency.value = 1800 * jitter;
+      const g = this.ctx.createGain();
+      g.gain.setValueAtTime(0.32, now);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 0.52);
+      src.connect(f); f.connect(g); g.connect(v.panner);
+      src.onended = () => { src.disconnect(); f.disconnect(); g.disconnect(); };
+      src.start(now); src.stop(now + 0.55);
+      this._releaseVoice(v, 0.58);
     } else if (kind === 'horn') {
       const osc = this.ctx.createOscillator();
       osc.type = 'sawtooth';

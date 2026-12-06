@@ -39,8 +39,13 @@ export class PhysicsWorld {
   }
 
   _buildStaticWorld() {
-    const floorBody = this.world.createRigidBody(RAPIER.RigidBodyDesc.fixed().setTranslation(0, -0.5, this.mapData.totalLength / 2));
-    this.world.createCollider(RAPIER.ColliderDesc.cuboid(40, 0.5, this.mapData.totalLength / 2 + 20), floorBody);
+    const g = this.mapData.grid;
+    const fCx = g ? g.originX + (g.cols * g.cellSize) * 0.5 : 0;
+    const fCz = g ? g.originZ + (g.rows * g.cellSize) * 0.5 : this.mapData.totalLength / 2;
+    const fHx = g ? (g.cols * g.cellSize) * 0.5 + 20 : 40;
+    const fHz = g ? (g.rows * g.cellSize) * 0.5 + 20 : this.mapData.totalLength / 2 + 20;
+    const floorBody = this.world.createRigidBody(RAPIER.RigidBodyDesc.fixed().setTranslation(fCx, -0.5, fCz));
+    this.world.createCollider(RAPIER.ColliderDesc.cuboid(fHx, 0.5, fHz), floorBody);
 
     for (const w of this.mapData.walls) {
       const rb = this.world.createRigidBody(RAPIER.RigidBodyDesc.fixed().setTranslation(w.x, w.y, w.z));
@@ -55,13 +60,22 @@ export class PhysicsWorld {
       this.doors.set(d.id, {
         id: d.id, body: rb, collider: col,
         baseX: d.x, baseY: d.y, baseZ: d.z, sx: d.sx, sy: d.sy, sz: d.sz,
-        hp: d.hp, maxHp: d.maxHp, stage: 0, angle: 0, targetAngle: 0, open: false, alive: true
+        hp: d.hp, maxHp: d.maxHp, stage: 0, angle: 0, targetAngle: 0, open: false, alive: true,
+        _safeRoomDoor: !!d._safeRoomDoor, roomId: d.roomId || null, isSafeExit: !!d.isSafeExit, locked: !!d.locked
       });
     }
 
     let dynamicPropCount = 0;
     for (const p of this.mapData.props) {
       const cfg = CONFIG.DESTRUCTIBLES[p.kind] || { hp: 35, mass: 25 };
+      // WHY: L3.4: лут-пропы (medkit, gold, weapon_cache) с hp=0 не блокируют проход и не создают RigidBody
+      if (cfg.hp === 0 && cfg.mass === 0) {
+        this.props.set(p.id, {
+          id: p.id, kind: p.kind, body: null, collider: null, mass: 0,
+          hp: 0, maxHp: 0, alive: true, x: p.x, y: p.y, z: p.z, sx: p.sx, sy: p.sy, sz: p.sz, roomId: p.roomId || null
+        });
+        continue;
+      }
       const useDynamic = cfg.mass > 0 && dynamicPropCount < 30;
       if (useDynamic) dynamicPropCount++;
       // WHY: Пониженное демпфирование (0.4/0.6) и трение 0.7 дают HL2-перекатывание бочек и ящиков
@@ -196,7 +210,7 @@ export class PhysicsWorld {
 
   damageDoor(doorId, dmg) {
     const d = this.doors.get(doorId);
-    if (!d || !d.alive) return null;
+    if (!d || !d.alive || d.locked || d._safeRoomDoor) return null;
     d.hp = Math.max(0, d.hp - dmg);
     const stages = CONFIG.DESTRUCTIBLES.door.stages;
     if (d.hp <= 0) {
@@ -214,15 +228,25 @@ export class PhysicsWorld {
 
   toggleDoor(doorId) {
     const d = this.doors.get(doorId);
-    if (!d || !d.alive) return false;
+    if (!d || !d.alive || d.locked) return false;
     d.open = !d.open;
+    d.targetAngle = d.open ? Math.PI * 0.48 : 0;
+    return true;
+  }
+
+  // WHY: L3.1/L3.3: централизованная блокировка/открытие двери safe room для синхронизации коллайдера и клиента
+  setDoorLocked(doorId, locked, open = false) {
+    const d = this.doors.get(doorId);
+    if (!d || !d.alive) return false;
+    d.locked = !!locked;
+    d.open = !!open;
     d.targetAngle = d.open ? Math.PI * 0.48 : 0;
     return true;
   }
 
   damageProp(propId, dmg, impulseVec = null) {
     const p = this.props.get(propId);
-    if (!p || !p.alive) return null;
+    if (!p || !p.alive || !p.body) return null;
     p.hp = Math.max(0, p.hp - dmg);
     if (impulseVec && p.body.isDynamic()) {
       p.body.applyImpulse(impulseVec, true);
@@ -240,7 +264,7 @@ export class PhysicsWorld {
   // WHY: B.3: радиальный импульс разбрасывает соседние динамические бочки/ящики при разрушении
   impulsePropsInRadius(x, z, radius = 3.0, impulse = 40, excludeId = null) {
     for (const pr of this.props.values()) {
-      if (!pr.alive || pr.id === excludeId || !pr.body.isDynamic()) continue;
+      if (!pr.alive || pr.id === excludeId || !pr.body || !pr.body.isDynamic()) continue;
       const pos = pr.body.translation();
       const dx = pos.x - x, dz = pos.z - z;
       const dist = Math.hypot(dx, dz);
@@ -257,7 +281,7 @@ export class PhysicsWorld {
     if (speed <= 1.0) return;
     const pRad = CONFIG.PHYSICS.PLAYER_RADIUS;
     for (const pr of this.props.values()) {
-      if (!pr.alive || !pr.body.isDynamic() || pr.mass > 50) continue;
+      if (!pr.alive || !pr.body || !pr.body.isDynamic() || pr.mass > 50) continue;
       const pos = pr.body.translation();
       const dx = pos.x - px, dz = pos.z - pz;
       const dist = Math.hypot(dx, dz);

@@ -209,7 +209,19 @@ export class InputManager {
     document.getElementById('m-ranged').addEventListener('touchstart', () => this._startBowDraw());
     document.getElementById('m-ranged').addEventListener('touchend', () => this._releaseBowDraw());
     document.getElementById('m-roll').addEventListener('touchstart', () => { this.rollQueued = true; });
-    document.getElementById('m-interact').addEventListener('touchstart', () => this.onAction('interact'));
+    document.getElementById('m-interact').addEventListener('touchstart', () => {
+      // WHY: Опционально A: тот же приоритет, что у десктопной E: pickup > drop > interact
+      if (!this.heldPropId && this.nearbyPropId) {
+        this.pickupQueued = this.nearbyPropId;
+        this.onAction('pickup', this.nearbyPropId);
+      } else if (this.heldPropId) {
+        this.dropQueued = true;
+        this.onAction('drop');
+      } else {
+        this.interactQueued = true;
+        this.onAction('interact');
+      }
+    });
   }
 
   sample() {
