@@ -18,6 +18,7 @@ import {
   clearBloodDecals,
   createZombieMesh,
   animateCharacter,
+  applyFootIK,
   createProjectileMesh,
   createFirstPersonRig,
   updateFirstPersonRig,
@@ -229,6 +230,9 @@ class GameClient {
     this.bowCharge = 0;
     this.bowOverhold = 0;
     this.bowSpreadMult = 1.0;
+    this._crossbowLoaded = true;
+    this._crossbowReloadT = 0;
+    this._throwPhase = 0;
 
     this.playerMeshes = new Map();
     this.zombieMeshes = new Map();
@@ -245,6 +249,8 @@ class GameClient {
     this.safeGateMeshes = new Map();
     this.activePings = [];
     this._frustum = new THREE.Frustum();
+    this._ikRaycaster = new THREE.Raycaster();
+    this._ikRaycaster.far = 3.0;
     this._projScreen = new THREE.Matrix4();
     this._frustumT = 0;
     this.lastSnap = null;
@@ -757,6 +763,7 @@ class GameClient {
       this.decorMeshes.push(sea, ship);
     }
 
+    console.log('[IK] colliders:', this.colliderMeshes.length, '— foot IK требует, чтобы пол был в этом массиве');
     this._applyGarnish(map);
   }
 
@@ -907,12 +914,26 @@ class GameClient {
     }
   }
 
+  _fireCrossbow() {
+    this._crossbowLoaded = false;
+    this._crossbowReloadT = 0;
+    this._onLocalAction('ranged');
+    this.feel.trigger('ranged_shot', { weapon: 'bow' });
+  }
+
   _onBowEvent(ev) {
     if (!this.playing) return;
     this.audio.unlock();
+    if (this.myRangedWeapon === 'crossbow') {
+      if (ev === 'start') {
+        if (this._crossbowLoaded && this.myAmmo > 0) this._fireCrossbow();
+      }
+      return;
+    }
     const w = CONFIG.RANGED_WEAPONS[this.myRangedWeapon] || CONFIG.RANGED_WEAPONS.bow;
     if (!w.bowDraw) {
       if (ev === 'start') {
+        this._throwPhase = 0.01;
         this._onLocalAction('ranged');
         this.feel.trigger('ranged_shot', { weapon: 'bow' });
       }
@@ -953,6 +974,24 @@ class GameClient {
     if (!cross) return;
     const w = CONFIG.RANGED_WEAPONS[this.myRangedWeapon] || CONFIG.RANGED_WEAPONS.bow;
     const cls = CONFIG.CLASSES[this.myClass] || CONFIG.CLASSES.archer;
+    if (this._throwPhase > 0) {
+      this._throwPhase += dt * 2.0;
+      if (this._throwPhase >= 1) this._throwPhase = 0;
+    }
+    if (this.myRangedWeapon === 'crossbow') {
+      this.bowDrawing = false;
+      const reloadTime = (w.reloadTime || 1.2) * (cls.rangedReloadMult || 1);
+      if (!this._crossbowLoaded) {
+        this._crossbowReloadT += dt;
+        if (this._crossbowReloadT >= reloadTime) {
+          this._crossbowLoaded = true;
+          this._crossbowReloadT = reloadTime;
+        }
+      }
+      cross.style.setProperty('--reload', String(this._crossbowLoaded ? 1 : Math.min(1, this._crossbowReloadT / reloadTime)));
+    } else {
+      cross.style.setProperty('--reload', '1');
+    }
     const drawTarget = (w.drawTime || 0.95) * (cls.rangedReloadMult || 1);
     const overhold = w.overholdTime || 2.2;
 
@@ -1052,6 +1091,7 @@ class GameClient {
       return;
     }
     if (type === 'melee' || type === 'throw') {
+      if (type === 'throw') this._throwPhase = 0.01;
       triggerMeleeSwing(this.playerMeshes.get(this.net.selfId));
       if (this.fpRig) {
         this.fpRig.userData.swingActive = true;
@@ -1421,7 +1461,10 @@ class GameClient {
         this.scene.add(mesh);
         this.playerMeshes.set(pNext.id, mesh);
       }
-      updatePlayerWeapon(mesh, pNext.melee);
+      const isSelfW = pNext.id === this.net.selfId;
+      const wCat = isSelfW && (this.input.weaponMode === 'ranged' || this.bowDrawing) ? 'ranged' : 'melee';
+      const wId = wCat === 'ranged' ? pNext.ranged : pNext.melee;
+      updatePlayerWeapon(mesh, wId, wCat, this.mats);
 
       const isSelf = pNext.id === this.net.selfId;
       if (isSelf) {
@@ -1439,6 +1482,7 @@ class GameClient {
       const pDist2 = mesh.position.distanceToSquared(this.camera.position);
       const pNoTrail = pDist2 > lodCfg.mid * lodCfg.mid;
       if (pNoTrail && mesh.userData.rig?.swingTrail) mesh.userData.rig.swingTrail.visible = false;
+      if (mesh.userData.rig?.weaponMount) mesh.userData.rig.weaponMount.visible = !pNoTrail;
 
       if (pNext.state === 'alive' && (mesh.userData._prevLifeState === 'downed' || mesh.userData._prevLifeState === 'dead')) {
         clearBloodDecals(mesh);
@@ -1452,10 +1496,11 @@ class GameClient {
           blocking: pNext.blocking,
           rolling: pNext.rolling,
           drawing: isSelf && this.bowDrawing ? this.bowCharge : 0,
+          crossbowLoaded: isSelf ? this._crossbowLoaded : true,
+          throwPhase: isSelf ? this._throwPhase : 0,
           isSelf,
           weaponMode: 'melee',
           lookAt: null,
-          groundY: 0,
           lodNoTrail: pNoTrail
         },
         dt,
@@ -1470,6 +1515,9 @@ class GameClient {
           }
         } : null
       );
+      if (pNext.state === 'alive' && !pNext.rolling && pDist2 < 144) {
+        applyFootIK(mesh, mesh.userData.rig, this._ikRaycaster, this.colliderMeshes, dt);
+      }
     }
     for (const [id, m] of this.playerMeshes.entries()) {
       if (!activeP.has(id)) { this.scene.remove(m); this.playerMeshes.delete(id); }
@@ -1508,6 +1556,7 @@ class GameClient {
         }
       }
       if (!showDetail && zRig?.swingTrail) zRig.swingTrail.visible = false;
+      if (zRig?.weaponMount) zRig.weaponMount.visible = showDetail;
       // WHY: В коопе зомби должен смотреть на ближайшего живого игрока (свою цель), а не на камеру наблюдателя
       let nearestPlayer = null;
       let nearestDist2 = Infinity;
@@ -1533,13 +1582,15 @@ class GameClient {
           attackWindup: zNext.attackWindup ?? 0,
           idleAllowed: nearestDist2 >= 225 && zNext.hp > 0.3 * zNext.maxHp,
           lookAt: lookAtArg,
-          groundY: zNext.type === 'executioner' ? this._getGroundY(mesh.position.z, bridgeProgress) : undefined,
           lodSimple,
           lodNoTrail: !showDetail
         },
         dt,
         this.camera.position
       );
+      if (dist2 < 100 && !zRig?.death && !zRig?.rolling) {
+        applyFootIK(mesh, zRig, this._ikRaycaster, this.colliderMeshes, dt);
+      }
       if (zNext.burning && Math.random() < 0.25) {
         this.particles.emit(mesh.position.x, mesh.position.y + 0.6, mesh.position.z, 1, 0xff6600, 1.5, -2, 0.4);
       }
@@ -1611,7 +1662,9 @@ class GameClient {
         this.projMeshes.set(pr.id, m);
       }
       m.position.set(pr.x, pr.y, pr.z);
-      if (pr.vx !== undefined && (Math.abs(pr.vx) + Math.abs(pr.vy) + Math.abs(pr.vz) > 0.2)) {
+      if (pr.kind === 'throwing_axe') {
+        m.rotation.z += dt * 8;
+      } else if (pr.vx !== undefined && (Math.abs(pr.vx) + Math.abs(pr.vy) + Math.abs(pr.vz) > 0.2)) {
         m.lookAt(pr.x + pr.vx, pr.y + pr.vy, pr.z + pr.vz);
       }
       if (pr.kind === 'bone_arrow' || pr.kind === 'fire_arrow' || pr.kind === 'bow') {
@@ -1679,8 +1732,13 @@ class GameClient {
       this.camera.rotation.set(this.input.pitch + shakeY * 0.25, this.input.yaw + shakeX * 0.25, 0, 'YXZ');
 
       this.fpRig.visible = this.myState !== 'dead';
+      const cbReload = CONFIG.RANGED_WEAPONS.crossbow?.reloadTime || 1.2;
       updateFirstPersonRig(this.fpRig, {
         melee: this.myMeleeWeapon,
+        ranged: this.myRangedWeapon,
+        crossbowLoaded: this._crossbowLoaded,
+        crossbowReloadPct: this._crossbowLoaded ? 1 : Math.min(1, this._crossbowReloadT / cbReload),
+        throwPhase: this._throwPhase,
         weaponMode: this.input.weaponMode,
         bowDrawing: this.bowDrawing,
         bowCharge: this.bowCharge,
