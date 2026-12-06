@@ -187,3 +187,24 @@ input[type="text"] {
 #stats-table { width: 100%; border-collapse: collapse; margin: 14px 0; font-size: 13px; }
 #stats-table th, #stats-table td { border-bottom: 1px solid #3a3128; padding: 6px 4px; text-align: center; }
 #stats-table th { color: #e39b4b; }
+
+#crosshair .ret-tick {
+  filter: drop-shadow(0 0 calc(var(--melee-charge, 0) * 6px) gold);
+}
+#crosshair.heavy-ready .ret-tick {
+  background: #ffd84d;
+  box-shadow: 0 0 8px rgba(255, 208, 64, 0.95);
+}
+#damage-direction {
+  position: fixed; top: 50%; left: 50%; width: 240px; height: 240px;
+  pointer-events: none; z-index: 18;
+  transform: translate(-50%, -50%) rotate(var(--dmg-angle, 0rad));
+  transition: opacity 0.2s;
+}
+#damage-direction::before {
+  content: ''; position: absolute; top: 0; left: 50%; transform: translateX(-50%);
+  width: 0; height: 0;
+  border-left: 16px solid transparent; border-right: 16px solid transparent;
+  border-bottom: 24px solid rgba(235, 36, 36, 0.9);
+  filter: drop-shadow(0 0 8px rgba(255, 40, 40, 0.85));
+}

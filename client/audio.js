@@ -33,8 +33,9 @@ export class AudioSystem {
     this.musicIntensity = 0.1;
     this.ambienceDuck = 0;
     this._drumTimer = null;
-    this._ambTimers = [];
+    this._ambTimers = new Set();
     this._tremorCooldown = 0;
+    this._lastSoundAt = new Map();
   }
 
   setVolume(v) {
@@ -43,6 +44,13 @@ export class AudioSystem {
     if (this.masterGain && this.ctx) {
       this.masterGain.gain.setTargetAtTime(this.volume, this.ctx.currentTime, 0.05);
     }
+  }
+
+  dispose() {
+    clearInterval(this._drumTimer);
+    for (const t of this._ambTimers) clearTimeout(t);
+    this._ambTimers.clear();
+    this.ctx?.close();
   }
 
   unlock() {
@@ -113,7 +121,7 @@ export class AudioSystem {
       panner.connect(wet);
       dry.connect(this.sfxDryBus);
       wet.connect(this.sfxWetBus);
-      this.voicePool.push({ panner, dry, wet, busy: false });
+      this.voicePool.push({ panner, dry, wet, busy: false, until: 0 });
     }
 
     // Ambience шина через StereoPannerNode (дешевле HRTF для фона)
@@ -180,16 +188,20 @@ export class AudioSystem {
     this.currentZone = name;
 
     const now = this.ctx.currentTime;
-    const fade = 0.3;
+    const ramp = (param, target) => {
+      param.cancelScheduledValues(now);
+      param.setValueAtTime(param.value, now);
+      param.linearRampToValueAtTime(target, now + 0.3);
+    };
     if (this.activeRevSlot === 'A') {
       this.reverbB.buffer = this.irCache[name];
-      this.revGainA.gain.setTargetAtTime(0.0, now, fade * 0.35);
-      this.revGainB.gain.setTargetAtTime(1.0, now, fade * 0.35);
+      ramp(this.revGainA.gain, 0.0);
+      ramp(this.revGainB.gain, 1.0);
       this.activeRevSlot = 'B';
     } else {
       this.reverbA.buffer = this.irCache[name];
-      this.revGainB.gain.setTargetAtTime(0.0, now, fade * 0.35);
-      this.revGainA.gain.setTargetAtTime(1.0, now, fade * 0.35);
+      ramp(this.revGainB.gain, 0.0);
+      ramp(this.revGainA.gain, 1.0);
       this.activeRevSlot = 'A';
     }
   }
@@ -248,6 +260,7 @@ export class AudioSystem {
     const scheduleWolf = () => {
       const ms = (aCfg.wolvesInterval[0] + Math.random() * (aCfg.wolvesInterval[1] - aCfg.wolvesInterval[0])) * 1000;
       const t = setTimeout(() => {
+        this._ambTimers.delete(t);
         if (this.ctx?.state === 'running') {
           const now = this.ctx.currentTime;
           const osc = this.ctx.createOscillator();
@@ -271,7 +284,7 @@ export class AudioSystem {
         }
         scheduleWolf();
       }, ms);
-      this._ambTimers.push(t);
+      this._ambTimers.add(t);
     };
     scheduleWolf();
 
@@ -279,6 +292,7 @@ export class AudioSystem {
     const scheduleCreak = () => {
       const ms = (aCfg.creakInterval[0] + Math.random() * (aCfg.creakInterval[1] - aCfg.creakInterval[0])) * 1000;
       const t = setTimeout(() => {
+        this._ambTimers.delete(t);
         if (this.ctx?.state === 'running') {
           const now = this.ctx.currentTime;
           const src = this.ctx.createBufferSource();
@@ -294,7 +308,7 @@ export class AudioSystem {
         }
         scheduleCreak();
       }, ms);
-      this._ambTimers.push(t);
+      this._ambTimers.add(t);
     };
     scheduleCreak();
 
@@ -302,6 +316,7 @@ export class AudioSystem {
     const scheduleDrip = () => {
       const ms = (8 + Math.random() * 12) * 1000;
       const t = setTimeout(() => {
+        this._ambTimers.delete(t);
         if (this.ctx?.state === 'running' && this.currentZone === 'castle') {
           const now = this.ctx.currentTime;
           const osc = this.ctx.createOscillator();
@@ -317,7 +332,7 @@ export class AudioSystem {
         }
         scheduleDrip();
       }, ms);
-      this._ambTimers.push(t);
+      this._ambTimers.add(t);
     };
     scheduleDrip();
   }
@@ -390,11 +405,35 @@ export class AudioSystem {
     }, 400);
   }
 
+  _allowSound(key, minGapMs = 75) {
+    const now = performance.now();
+    const prev = this._lastSoundAt.get(key) || 0;
+    if (now - prev < minGapMs) return false;
+    this._lastSoundAt.set(key, now);
+    return true;
+  }
+
+  // WHY: Освобождаем слоты по аудио-часам ctx.currentTime вместо setTimeout, который троттлится в фоновых вкладках до 1 Гц
+  _reclaimVoices() {
+    if (!this.ctx) return;
+    const now = this.ctx.currentTime;
+    for (let i = 0; i < this.voicePool.length; i++) {
+      const slot = this.voicePool[i];
+      if (slot.busy && now >= slot.until) {
+        slot.busy = false;
+        this.activeVoices = Math.max(0, this.activeVoices - 1);
+      }
+    }
+  }
+
   _acquireVoice(x, y, z, { refDist = 4, maxDist = 52, dry = 0.7, wet = 0.3 } = {}) {
-    if (!this.ctx || this.ctx.state !== 'running' || this.activeVoices >= MAX_ACTIVE_3D) return null;
+    if (!this.ctx || this.ctx.state !== 'running') return null;
+    this._reclaimVoices();
+    if (this.activeVoices >= MAX_ACTIVE_3D) return null;
     const v = this.voicePool.find((slot) => !slot.busy);
     if (!v) return null;
     v.busy = true;
+    v.until = this.ctx.currentTime + 2.0;
     this.activeVoices++;
     v.panner.refDistance = refDist;
     v.panner.maxDistance = maxDist;
@@ -405,10 +444,8 @@ export class AudioSystem {
   }
 
   _releaseVoice(v, delaySec) {
-    setTimeout(() => {
-      v.busy = false;
-      this.activeVoices = Math.max(0, this.activeVoices - 1);
-    }, Math.ceil(delaySec * 1000) + 30);
+    if (!this.ctx || !v) return;
+    v.until = this.ctx.currentTime + delaySec + 0.03;
   }
 
   updateListener(pos, forward) {
@@ -462,6 +499,7 @@ export class AudioSystem {
 
   // 3-слойный удар: Thud + Squelch + Material Ring
   playMeleeHit({ material = 'flesh', weight = 0.5, x = 0, y = 1, z = 0 } = {}) {
+    if (!this._allowSound('hit', 70)) return;
     const v = this._acquireVoice(x, y, z, { refDist: 4, maxDist: 50, dry: 0.7, wet: 0.3 });
     if (!v) return;
     const now = this.ctx.currentTime;
@@ -630,6 +668,7 @@ export class AudioSystem {
   play3D(kind, x, y, z, opts = {}) {
     if (kind === 'bow_draw') { this.playBowDraw(x, y, z, opts.charge || 0); return; }
     if (kind === 'step') { this.playFootstep(x, y, z, opts.surface || 'dirt'); return; }
+    if (kind !== 'horn' && !this._allowSound(kind, 80)) return;
     const v = this._acquireVoice(x, y, z, {
       refDist: kind === 'horn' ? 14 : 4,
       maxDist: kind === 'horn' ? 120 : 52,
@@ -671,8 +710,8 @@ export class AudioSystem {
       const form = this.ctx.createBiquadFilter();
       form.type = 'bandpass'; form.frequency.value = kind === 'monk' ? 880 : 420; form.Q.value = 3.5;
       const g = this.ctx.createGain();
-      g.gain.setValueAtTime(0.3, now);
-      g.gain.exponentialRampToValueAtTime(0.001, now + 0.4);
+      g.gain.setValueAtTime(0.2, now);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 0.36);
       osc.connect(form); form.connect(g); g.connect(v.panner);
       osc.onended = () => { osc.disconnect(); form.disconnect(); g.disconnect(); };
       osc.start(now); osc.stop(now + 0.42);
@@ -683,8 +722,8 @@ export class AudioSystem {
       const f = this.ctx.createBiquadFilter();
       f.type = 'lowpass'; f.frequency.value = kind === 'fire' ? 620 : 950;
       const g = this.ctx.createGain();
-      g.gain.setValueAtTime(0.4, now);
-      g.gain.exponentialRampToValueAtTime(0.001, now + 0.44);
+      g.gain.setValueAtTime(0.26, now);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 0.4);
       src.connect(f); f.connect(g); g.connect(v.panner);
       src.onended = () => { src.disconnect(); f.disconnect(); g.disconnect(); };
       src.start(now); src.stop(now + 0.46);

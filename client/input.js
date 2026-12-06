@@ -10,14 +10,27 @@ export class InputManager {
     this.blockHeld = false;
     this.rollQueued = false;
     this.jumpQueued = false;
+    this.interactQueued = false;
     this.weaponMode = 'melee'; // 'melee' | 'ranged' (переключение на Q)
     this.bowHeld = false;
     this.meleeHoldStart = 0;
+    this.sensitivity = Math.max(0.3, Math.min(3.0, parseFloat(localStorage.getItem('m4d_sensitivity')) || 1.0));
     this.joyVec = { x: 0, y: 0 };
     this.isTouch = 'ontouchstart' in window || navigator.maxTouchPoints > 0;
 
     this._bindDesktop();
     if (this.isTouch) this._bindMobile();
+  }
+
+  get meleeHoldProgress() {
+    return this.meleeHoldStart > 0
+      ? Math.min(1, (performance.now() - this.meleeHoldStart) / 320)
+      : 0;
+  }
+
+  setSensitivity(v) {
+    this.sensitivity = Math.max(0.3, Math.min(3.0, Number(v) || 1.0));
+    localStorage.setItem('m4d_sensitivity', String(this.sensitivity));
   }
 
   setWeaponMode(mode) {
@@ -63,8 +76,8 @@ export class InputManager {
     });
     document.addEventListener('mousemove', (e) => {
       if (!this.pointerLocked) return;
-      this.yaw -= e.movementX * 0.0024;
-      this.pitch = Math.max(-0.95, Math.min(0.65, this.pitch - e.movementY * 0.0022));
+      this.yaw -= e.movementX * 0.0024 * this.sensitivity;
+      this.pitch = Math.max(-0.95, Math.min(0.65, this.pitch - e.movementY * 0.0022 * this.sensitivity));
     });
     window.addEventListener('keydown', (e) => {
       if (document.activeElement?.tagName === 'INPUT') return;
@@ -75,7 +88,7 @@ export class InputManager {
       if (e.code === 'KeyQ') this.setWeaponMode(this.weaponMode === 'melee' ? 'ranged' : 'melee');
       if (e.code === 'KeyV') this.onAction('toggle_cam');
       if (e.code === 'KeyF') this._startBowDraw();
-      if (e.code === 'KeyE') this.onAction('interact');
+      if (e.code === 'KeyE') this.interactQueued = true;
       if (e.code === 'KeyG') this.onAction('ping');
       if (e.code === 'KeyB') this.onAction('toggle_forge');
       if (e.code === 'Digit1') this.onAction('throw', 1);
@@ -180,10 +193,11 @@ export class InputManager {
     const out = {
       moveX: mx, moveZ: mz, yaw: this.yaw, pitch: this.pitch,
       jump: this.jumpQueued, sprint: this.keys.has('ShiftLeft') && !this.bowHeld,
-      roll: this.rollQueued, block: this.blockHeld, interact: this.keys.has('KeyE')
+      roll: this.rollQueued, block: this.blockHeld, interact: this.interactQueued
     };
     this.jumpQueued = false;
     this.rollQueued = false;
+    this.interactQueued = false;
     return out;
   }
 }

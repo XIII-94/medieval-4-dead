@@ -658,23 +658,32 @@ export function createFirstPersonRig() {
 
   // Лук от 1-го лица с натяжением и тремором
   const bowGroup = new THREE.Group();
-  bowGroup.position.set(-0.22, -0.18, -0.62);
-  const bowLimb = new THREE.Mesh(new THREE.TorusGeometry(0.46, 0.024, 6, 18, Math.PI * 1.06), SHARED_MATS.wood);
+  bowGroup.position.set(-0.26, -0.25, -0.56);
+  const bowLimb = new THREE.Mesh(new THREE.TorusGeometry(0.33, 0.019, 6, 18, Math.PI * 1.04), SHARED_MATS.wood);
   bowLimb.rotation.set(0, Math.PI / 2, -Math.PI / 2);
+
+  // Живая тетива из 3 точек (верхнее плечо -> хвостовик -> нижнее плечо)
+  const strGeo = new THREE.BufferGeometry().setFromPoints([
+    new THREE.Vector3(0, 0.33, 0.02),
+    new THREE.Vector3(0.04, 0.0, 0.08),
+    new THREE.Vector3(0, -0.33, 0.02)
+  ]);
+  const bowString = new THREE.Line(strGeo, new THREE.LineBasicMaterial({ color: 0xd8cbb8 }));
+
   const nockedArrow = new THREE.Group();
-  const aShaft = new THREE.Mesh(new THREE.CylinderGeometry(0.011, 0.011, 0.84, 5), SHARED_MATS.wood);
+  const aShaft = new THREE.Mesh(new THREE.CylinderGeometry(0.009, 0.009, 0.72, 5), SHARED_MATS.wood);
   aShaft.rotation.x = Math.PI / 2;
-  const aTip = new THREE.Mesh(new THREE.ConeGeometry(0.03, 0.12, 4), SHARED_MATS.steel);
+  const aTip = new THREE.Mesh(new THREE.ConeGeometry(0.022, 0.09, 4), SHARED_MATS.steel);
   aTip.rotation.x = -Math.PI / 2;
-  aTip.position.z = -0.45;
+  aTip.position.z = -0.38;
   nockedArrow.add(aShaft, aTip);
-  nockedArrow.position.set(0.08, 0.04, 0.12);
-  bowGroup.add(bowLimb, nockedArrow);
+  nockedArrow.position.set(0.05, 0.02, 0.08);
+  bowGroup.add(bowLimb, bowString, nockedArrow);
   bowGroup.visible = false;
 
   rig.add(rightHand, leftHand, bowGroup);
   rig.userData = {
-    rightHand, leftHand, weaponHolder, bowGroup, nockedArrow,
+    rightHand, leftHand, weaponHolder, bowGroup, bowString, nockedArrow,
     currentWeapon: 'sword', swingPhase: 0, swingActive: false, recoil: 0, swayT: 0, blockW: 0
   };
   return rig;
@@ -711,13 +720,19 @@ export function updateFirstPersonRig(fpRig, opts, dt) {
     const tx = tremor > 0 ? Math.sin(performance.now() * 0.048) * tremor : 0;
     const ty = tremor > 0 ? Math.cos(performance.now() * 0.037) * tremor : 0;
     u.bowGroup.position.set(
-      -0.22 + draw * 0.1 + swayX * 0.5 + tx,
-      -0.18 + draw * 0.06 - swayY * 0.5 + ty,
-      -0.62 - draw * 0.05 + (opts.recoilZ || u.recoil * 0.12)
+      -0.26 + draw * 0.07 + swayX * 0.4 + tx,
+      -0.25 + draw * 0.05 - swayY * 0.4 + ty,
+      -0.56 - draw * 0.04 + (opts.recoilZ || u.recoil * 0.1)
     );
-    u.bowGroup.rotation.z = -0.15 - draw * 0.12;
-    u.nockedArrow.position.z = 0.08 + draw * 0.34;
+    u.bowGroup.rotation.z = -0.18 - draw * 0.1;
+    const pullZ = 0.06 + draw * 0.28;
+    u.nockedArrow.position.z = pullZ;
     u.nockedArrow.visible = opts.ammo > 0;
+    if (u.bowString) {
+      const sp = u.bowString.geometry.attributes.position;
+      sp.setXYZ(1, 0.04, 0.02, pullZ + 0.22);
+      sp.needsUpdate = true;
+    }
   } else {
     const sw = evalSwingCurve(u.swingPhase);
     u.rightHand.position.set(
@@ -826,9 +841,26 @@ export class BloodDecalPool {
     this.color = new THREE.Color();
     this.records = [];
 
-    const geo = new THREE.CircleGeometry(0.46, 9);
+    const bc = document.createElement('canvas');
+    bc.width = bc.height = 128;
+    const bctx = bc.getContext('2d');
+    const rg = bctx.createRadialGradient(64, 64, 6, 64, 64, 42);
+    rg.addColorStop(0, 'rgba(255,255,255,0.95)');
+    rg.addColorStop(0.6, 'rgba(210,210,210,0.75)');
+    rg.addColorStop(1, 'rgba(0,0,0,0)');
+    bctx.fillStyle = rg;
+    bctx.beginPath(); bctx.arc(64, 64, 42, 0, Math.PI * 2); bctx.fill();
+    bctx.fillStyle = 'rgba(230,230,230,0.85)';
+    for (let k = 0; k < 18; k++) {
+      const a = (k / 18) * Math.PI * 2 + (k % 3) * 0.2;
+      const dist = 20 + (k * 7) % 34;
+      const r = 3 + (k * 5) % 11;
+      bctx.beginPath(); bctx.arc(64 + Math.cos(a) * dist, 64 + Math.sin(a) * dist, r, 0, Math.PI * 2); bctx.fill();
+    }
+    const bloodTex = new THREE.CanvasTexture(bc);
+    const geo = new THREE.PlaneGeometry(1.15, 1.15);
     geo.rotateX(-Math.PI / 2);
-    const mat = new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.82, depthWrite: false });
+    const mat = new THREE.MeshBasicMaterial({ map: bloodTex, color: 0xffffff, transparent: true, opacity: 0.85, depthWrite: false });
     this.mesh = new THREE.InstancedMesh(geo, mat, maxCount);
     this.mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
 
@@ -865,7 +897,7 @@ export class BloodDecalPool {
     this.dummy.scale.set(rec.baseScale * spread, 1, rec.baseScale * spread);
     this.dummy.updateMatrix();
     this.mesh.setMatrixAt(i, this.dummy.matrix);
-    this.color.setRGB(0.45 - dry * 0.25, 0.03, 0.03);
+    this.color.setRGB(0.28 - dry * 0.14, 0.015, 0.015);
     this.mesh.setColorAt(i, this.color);
   }
 

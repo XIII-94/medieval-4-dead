@@ -148,11 +148,16 @@ export class PhysicsWorld {
     }
   }
 
-  openSafeRoomExit(interId) {
+  openSafeRoomExit(interId, inter = null) {
     const gate = this.safeGateColliders.get(interId);
     if (gate && gate.active) {
       this.world.removeRigidBody(gate.body);
       gate.active = false;
+    }
+    // Опускаем входную решётку за спиной команды, чтобы орда не зашла в Safe Room
+    if (inter) {
+      const rb = this.world.createRigidBody(RAPIER.RigidBodyDesc.fixed().setTranslation(inter.x, inter.y, inter.z));
+      this.world.createCollider(RAPIER.ColliderDesc.cuboid(inter.sx / 2, inter.sy / 2, inter.sz / 2), rb);
     }
   }
 

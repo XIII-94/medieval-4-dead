@@ -285,7 +285,7 @@ export class GameRoom {
     p.attackCd = w.cooldown * c.rangedReloadMult;
     this.director.addNoise(w.noise);
 
-    const origin = { x: p.x, y: p.y + 0.62, z: p.z };
+    const origin = { x: p.x, y: p.y + 0.68, z: p.z };
     const len = Math.hypot(dirArr[0], dirArr[1], dirArr[2]) || 1;
     const spread = w.spread * spreadMult;
     const dir = {
@@ -404,7 +404,7 @@ export class GameRoom {
       } else if (inter.kind === 'safe_room_gate' && inter.state === 'open') {
         if (dist2D(p.x, p.z, inter.x, inter.z) < 4.5 || dist2D(p.x, p.z, inter.x, inter.exitZ) < 4.5) {
           inter.state = 'exit_open';
-          this.physics.openSafeRoomExit(inter.id);
+          this.physics.openSafeRoomExit(inter.id, inter);
           this._activateCheckpoint(inter.segment + 1);
           return;
         }
