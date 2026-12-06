@@ -555,7 +555,7 @@ export class GameRoom {
         for (const z of this.zombies.values()) {
           if (dist2D(p.x, p.z, z.x, z.z) < 3.4) z.stunned = Math.max(z.stunned, 2.2);
         }
-        this.broadcastEvent({ kind: 'parry', playerId: p.id, x: p.x, y: p.y + 0.6, z: p.z });
+        this.broadcastEvent({ kind: 'perfect_block', playerId: p.id, x: p.x, y: p.y + 0.6, z: p.z });
         return;
       }
       finalDmg = Math.round(finalDmg * (1 - CONFIG.PHYSICS.BLOCK_DAMAGE_REDUCTION));
