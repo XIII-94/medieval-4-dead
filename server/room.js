@@ -91,6 +91,7 @@ export class GameRoom {
   removePlayer(socketId) {
     const p = this.players.get(socketId);
     if (!p) return;
+    if (p.heldPropId) this._dropProp(p, null);
 
     if (this.phase === 'playing') {
       p.isBot = true;
@@ -170,6 +171,7 @@ export class GameRoom {
       p.onGround = true;
       p.rangedDrawing = false;
       p.jumpAckSeq = 0;
+      p.heldPropId = null;
       this.physics.createCharacterBody(
         p.id, 'player', p.x, p.y, p.z,
         CONFIG.PHYSICS.PLAYER_RADIUS, CONFIG.PHYSICS.PLAYER_HALF_HEIGHT
@@ -230,7 +232,18 @@ export class GameRoom {
     if (!p || this.phase !== 'playing' || p.state === 'dead') return;
     if (p.grabbedBy) return;
 
-    if (action.type === 'melee' && p.state === 'alive') this._performMelee(p, action.dir, !!action.heavy);
+    if (action.type === 'pickup' && p.state === 'alive') this._tryPickup(p, action.propId);
+    else if (action.type === 'drop' && p.state === 'alive') this._dropProp(p, null);
+    else if (action.type === 'throw' && p.state === 'alive' && p.heldPropId) {
+      const dir = action.dir || [-Math.sin(p.yaw), 0, -Math.cos(p.yaw)];
+      const speed = Math.min(18, Math.max(4, Number(action.throwSpeed) || 12));
+      const vel = {
+        x: dir[0] * speed + (p.vel?.x || 0) * 0.5,
+        y: dir[1] * speed + 2.0,
+        z: dir[2] * speed + (p.vel?.z || 0) * 0.5
+      };
+      this._dropProp(p, vel);
+    } else if (action.type === 'melee' && p.state === 'alive') this._performMelee(p, action.dir, !!action.heavy);
     else if (action.type === 'ranged') this._performRanged(p, action.origin, action.dir, action.clientTime, action.charge, action.spreadMult);
     else if (action.type === 'throw' && p.state === 'alive') this._performThrow(p, action.slot, action.origin, action.dir);
     else if (action.type === 'medkit' && p.state === 'alive') this._useMedkit(p);
@@ -348,11 +361,10 @@ export class GameRoom {
         const dmg = calcRangedDamage(p.ranged, p.cls, CONFIG.ZOMBIES[bestZ.type].armor, headshot);
         this._damageZombie(bestZ, dmg, p.id, { x: dir.x * 4, z: dir.z * 4 }, headshot);
       } else if (wallHit && wallHit.meta.type === 'prop') {
-        const res = this.physics.damageProp(wallHit.meta.id, w.damage, { x: dir.x * 10, y: 2, z: dir.z * 10 });
-        if (res) {
-          this.broadcastEvent({ kind: 'break', target: 'prop', ...res });
-          if (res.broken && res.kind === 'powder_barrel') this._detonateBarrel(res.x, res.y, res.z, p.id);
-        }
+        this._damageProp(wallHit.meta.id, w.damage, wallHit.x, wallHit.y, wallHit.z, {
+          playerId: p.id,
+          impulse: { x: dir.x * 10, y: 2, z: dir.z * 10 }
+        });
       }
     } else {
       const id = `proj_${this.nextEntityId++}`;
@@ -494,6 +506,105 @@ export class GameRoom {
     this.io.to(this.code).emit(MSG.CHAT_BROADCAST, { sender: 'КУЗНИЦА', text: `${p.name}: ${up.name} (ур. ${lvl + 1})` });
   }
 
+  // WHY: S.1: единый серверный метод повреждения props (лук, арбалет, ближний бой) с prop_hit / prop_break
+  _damageProp(propId, damage, hitX, hitY, hitZ, opts = {}) {
+    const pr = this.physics.props.get(propId);
+    if (!pr || !pr.alive) return false;
+    const cfg = CONFIG.DESTRUCTIBLES[pr.kind];
+    if (!cfg || !cfg.hp) return false;
+
+    const res = this.physics.damageProp(propId, damage, opts.impulse || null);
+    if (!res) return false;
+    if (!res.broken) {
+      this.broadcastEvent({
+        kind: 'prop_hit', id: propId, propKind: pr.kind,
+        x: hitX, y: hitY, z: hitZ, dmg: Math.round(damage)
+      });
+      return false;
+    }
+
+    // Если кто-то держал этот prop — освобождаем руки
+    for (const pl of this.players.values()) {
+      if (pl.heldPropId === propId) pl.heldPropId = null;
+    }
+
+    const isPowder = pr.kind === 'powder_barrel';
+    this.physics.impulsePropsInRadius(res.x, res.z, isPowder ? 4.0 : 2.5, isPowder ? 200 : 60, pr.id);
+    this.broadcastEvent({ kind: 'prop_break', id: pr.id, propKind: pr.kind, x: res.x, y: res.y + 0.3, z: res.z });
+    if (isPowder) this._detonateBarrel(res.x, res.y, res.z, opts.playerId || null);
+    return true;
+  }
+
+  // WHY: T.1: подъём лёгких props (<= 30 кг) в радиусе 2 м с переводом в KinematicPositionBased
+  _tryPickup(player, propId) {
+    if (player.heldPropId || player.state !== 'alive') return;
+    if (player.rangedDrawing || player.blocking || player.rolling) return;
+    const pr = this.physics.props.get(propId);
+    if (!pr || !pr.alive) return;
+    const cfg = CONFIG.DESTRUCTIBLES[pr.kind];
+    if (!cfg || !cfg.mass || cfg.mass > 30) return;
+
+    const pos = pr.body.translation();
+    if (Math.hypot(pos.x - player.x, pos.z - player.z) > 2.2) return;
+
+    this.physics.setPropKinematic(pr, true, { x: 0, y: 0, z: 0 }, { x: 0, y: 0, z: 0 });
+    pr._stuckT = 0;
+    pr._thrownAt = 0;
+    player.heldPropId = pr.id;
+    this.broadcastEvent({ kind: 'prop_pickup', playerId: player.id, propId: pr.id });
+  }
+
+  _dropProp(player, throwVelocity = null) {
+    if (!player.heldPropId) return;
+    const pr = this.physics.props.get(player.heldPropId);
+    player.heldPropId = null;
+    if (!pr || !pr.alive) return;
+
+    const angvel = throwVelocity
+      ? { x: (Math.random() - 0.5) * 4, y: (Math.random() - 0.5) * 4, z: (Math.random() - 0.5) * 4 }
+      : { x: 0, y: 0, z: 0 };
+    const linvel = throwVelocity || { x: 0, y: -0.5, z: 0 };
+    this.physics.setPropKinematic(pr, false, linvel, angvel);
+    if (throwVelocity) {
+      pr._thrownAt = this.serverTime;
+      pr._thrownBy = player.id;
+    }
+    this.broadcastEvent({ kind: 'prop_drop', playerId: player.id, propId: pr.id, thrown: !!throwVelocity });
+  }
+
+  // WHY: T.4: брошенные props (> 3 м/с, окно 3 с) наносят урон и отбрасывают зомби по 1 разу за бросок
+  _updateThrownProps() {
+    for (const pr of this.physics.props.values()) {
+      if (!pr.alive || !pr.body || !pr._thrownAt) continue;
+      if (this.serverTime - pr._thrownAt > 3.0) {
+        pr._thrownAt = 0;
+        continue;
+      }
+      const vel = pr.body.linvel();
+      const speed = Math.hypot(vel.x, vel.y, vel.z);
+      if (speed < 3.0) continue;
+
+      const tr = pr.body.translation();
+      let hitAny = false;
+      for (const z of [...this.zombies.values()]) {
+        const dx = z.x - tr.x, dz = z.z - tr.z;
+        const dist2 = dx * dx + dz * dz;
+        if (dist2 < 1.1 && !z._hitByProp?.has(pr.id)) {
+          const d = Math.sqrt(dist2) || 1;
+          const dmg = Math.round(20 + speed * 8);
+          const force = speed * 2.5;
+          if (!z._hitByProp) z._hitByProp = new Set();
+          z._hitByProp.add(pr.id);
+          this._damageZombie(z, dmg, pr._thrownBy, { x: (dx / d) * force, z: (dz / d) * force }, false);
+          hitAny = true;
+        }
+      }
+      if (hitAny && speed > 5) {
+        pr.body.setLinvel({ x: vel.x * 0.7, y: vel.y * 0.9, z: vel.z * 0.7 }, true);
+      }
+    }
+  }
+
   _detonateBarrel(x, y, z, attackerId) {
     const cfg = CONFIG.DESTRUCTIBLES.powder_barrel;
     this.director.addNoise(90);
@@ -589,6 +700,7 @@ export class GameRoom {
     }
 
     if (p.hp <= 0) {
+      if (p.heldPropId) this._dropProp(p, null);
       if (p.state === 'alive') {
         if (this.players.size === 1 && p.cons.medkit > 0) {
           p.cons.medkit -= 1;
@@ -621,6 +733,7 @@ export class GameRoom {
     }
     for (const z of this.zombies.values()) this._updateZombie(z, dt);
     this._updateProjectiles(dt);
+    this._updateThrownProps();
     this._updateFires(dt);
     this._updateInteractives(dt);
 
@@ -900,6 +1013,25 @@ export class GameRoom {
     if (p.onGround && p.vel.y < 0) p.vel.y = 0;
     // B.4: идущий игрок (> 1 м/с) толкает ближайшие динамические бочки и ящики
     this.physics.pushNearbyProps(p.x, p.z, p.vel.x, p.vel.z);
+
+    // WHY: T.2: держим prop в 1.2 м перед взглядом игрока (-sin/-cos), не протыкая стены
+    if (p.heldPropId) {
+      const pr = this.physics.props.get(p.heldPropId);
+      if (!pr || !pr.alive) {
+        p.heldPropId = null;
+      } else {
+        const tx = p.x - Math.sin(p.yaw) * 1.2;
+        const tz = p.z - Math.cos(p.yaw) * 1.2;
+        const ty = p.y + 0.25;
+        if (!this.physics.isPropPathBlocked(pr, tx, ty, tz)) {
+          pr.body.setNextKinematicTranslation({ x: tx, y: ty, z: tz });
+          pr._stuckT = 0;
+        } else {
+          pr._stuckT = (pr._stuckT || 0) + dt;
+          if (pr._stuckT > 2.0) this._dropProp(p, null);
+        }
+      }
+    }
   }
 
   _updateBotAI(bot) {
@@ -1116,6 +1248,17 @@ export class GameRoom {
           );
           if (wallHit && (wallHit.meta.type === 'wall' || wallHit.meta.type === 'door')) {
             hit = true;
+          } else if (!pr.fromZombie) {
+            const propHit = this.physics.raycastProps({ x: pr.x, y: pr.y, z: pr.z }, { x: nx, y: ny, z: nz });
+            if (propHit) {
+              const wp = CONFIG.RANGED_WEAPONS[pr.kind];
+              const pDmg = (wp ? wp.damage : pr.damage || 25) * (pr.dmgScale || 1.0);
+              this._damageProp(propHit.propId, pDmg, propHit.x, propHit.y, propHit.z, {
+                playerId: pr.ownerId,
+                impulse: { x: segDx / segLen * 8, y: 1.5, z: segDz / segLen * 8 }
+              });
+              hit = true;
+            }
           }
         }
       }
@@ -1255,7 +1398,7 @@ export class GameRoom {
         hp: Math.ceil(p.hp), maxHp: p.maxHp, stam: Math.round(p.stamina),
         state: p.state, reviveProg: +p.reviveProg.toFixed(2),
         melee: p.melee, ranged: p.ranged, ammo: p.ammo, cons: p.cons,
-        ackSeq: p.ackSeq, blocking: p.blocking, rolling: p.rolling, grabbedBy: p.grabbedBy, gold: p.gold,
+        ackSeq: p.ackSeq, blocking: p.blocking, rolling: p.rolling, grabbedBy: p.grabbedBy, gold: p.gold, heldPropId: p.heldPropId || null,
         vx: Math.round((p.vel?.x || 0) * 100) / 100,
         vy: Math.round((p.vel?.y || 0) * 100) / 100,
         vz: Math.round((p.vel?.z || 0) * 100) / 100,

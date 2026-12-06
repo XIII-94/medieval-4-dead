@@ -12,6 +12,11 @@ export class InputManager {
     this.rollQueued = false;
     this.jumpQueued = false;
     this.interactQueued = false;
+    this.heldPropId = null;
+    this.nearbyPropId = null;
+    this.pickupQueued = null;
+    this.dropQueued = false;
+    this.throwQueued = false;
     this.weaponMode = 'melee'; // 'melee' | 'ranged' (переключение на Q)
     this.bowHeld = false;
     this.meleeHoldStart = 0;
@@ -95,7 +100,18 @@ export class InputManager {
       if (e.code === 'KeyQ') this.setWeaponMode(this.weaponMode === 'melee' ? 'ranged' : 'melee');
       if (e.code === 'KeyV') this.onAction('toggle_cam');
       if (e.code === 'KeyF') this._startBowDraw();
-      if (e.code === 'KeyE') this.interactQueued = true;
+      if (e.code === 'KeyE') {
+        // WHY: T.3: строгий приоритет E: pickup > drop > обычный interact
+        if (!this.heldPropId && this.nearbyPropId) {
+          this.pickupQueued = this.nearbyPropId;
+          this.onAction('pickup', this.nearbyPropId);
+        } else if (this.heldPropId) {
+          this.dropQueued = true;
+          this.onAction('drop');
+        } else {
+          this.interactQueued = true;
+        }
+      }
       if (e.code === 'KeyG') this.onAction('ping');
       if (e.code === 'KeyB') this.onAction('toggle_forge');
       if (e.code === 'Digit1') this.onAction('throw', 1);
@@ -110,6 +126,11 @@ export class InputManager {
     window.addEventListener('mousedown', (e) => {
       if (!this.pointerLocked) return;
       if (e.button === 0) {
+        if (this.heldPropId) {
+          this.throwQueued = true;
+          this.onAction('throw_prop');
+          return;
+        }
         if (this.weaponMode === 'ranged') this._startBowDraw();
         else this.meleeHoldStart = performance.now();
       }
@@ -201,11 +222,15 @@ export class InputManager {
     const out = {
       moveX: mx, moveZ: mz, yaw: this.yaw, pitch: this.pitch,
       jump: this.jumpQueued, sprint: this.keys.has('ShiftLeft') && !this.bowHeld,
-      roll: this.rollQueued, block: this.blockHeld, interact: this.interactQueued
+      roll: this.rollQueued, block: this.blockHeld, interact: this.interactQueued,
+      holdingProp: !!this.heldPropId, nearbyPropId: this.nearbyPropId || null
     };
     this.jumpQueued = false;
     this.rollQueued = false;
     this.interactQueued = false;
+    this.pickupQueued = null;
+    this.dropQueued = false;
+    this.throwQueued = false;
     return out;
   }
 }

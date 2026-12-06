@@ -19,6 +19,7 @@ export class PhysicsWorld {
     this.colliderToEntity = new Map();
     this.doors = new Map();
     this.props = new Map();
+    this._rbToPropId = new Map();
     this.drawbridgeCollider = null;
     this.safeGateColliders = new Map();
     // WHY: KinematicCharacterController решает скольжение капсулы и step-up 0.25 м; try/catch страхует от версионных отличий Rapier WASM
@@ -75,6 +76,7 @@ export class PhysicsWorld {
       this.colliderToEntity.set(col.handle, { type: 'prop', id: p.id });
       p._rb = rb;
       p._col = col;
+      this._rbToPropId.set(rb.handle, p.id);
       this.props.set(p.id, {
         id: p.id, kind: p.kind, body: rb, collider: col, mass: cfg.mass || 0,
         hp: p.hp, maxHp: p.hp, alive: true, sx: p.sx, sy: p.sy, sz: p.sz
@@ -320,6 +322,53 @@ export class PhysicsWorld {
       z: origin.z + dir.z * hit.toi,
       meta
     };
+  }
+
+  // WHY: S.2: быстрый Rapier raycast от prev до next с обратным маппингом rb.handle -> propId
+  raycastProps(prev, next, excludeBody = null) {
+    const dx = next.x - prev.x, dy = next.y - prev.y, dz = next.z - prev.z;
+    const len = Math.hypot(dx, dy, dz);
+    if (len < 0.001) return null;
+    const dir = { x: dx / len, y: dy / len, z: dz / len };
+    const ray = new RAPIER.Ray(prev, dir);
+    const hit = excludeBody
+      ? this.world.castRay(ray, len, true, undefined, undefined, undefined, excludeBody)
+      : this.world.castRay(ray, len, true);
+    if (!hit) return null;
+    const rb = hit.collider?.parent?.();
+    const propId = (rb && this._rbToPropId.get(rb.handle)) || (this.colliderToEntity.get(hit.collider.handle)?.type === 'prop' ? this.colliderToEntity.get(hit.collider.handle).id : null);
+    if (!propId) return null;
+    const toi = hit.toi ?? hit.timeOfImpact ?? 0;
+    return {
+      propId,
+      t: toi,
+      x: prev.x + dir.x * toi,
+      y: prev.y + dir.y * toi,
+      z: prev.z + dir.z * toi
+    };
+  }
+
+  // WHY: T.2: проверка пути held-пропа против статических стен (shape cast + AABB фолбэк)
+  isPropPathBlocked(pr, tx, ty, tz) {
+    const r = Math.max(pr.sx, pr.sz) * 0.5;
+    for (const w of this.mapData.walls) {
+      if (Math.abs(tx - w.x) < w.sx * 0.5 + r && Math.abs(tz - w.z) < w.sz * 0.5 + r && Math.abs(ty - w.y) < w.sy * 0.5 + pr.sy * 0.5) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  setPropKinematic(pr, isKinematic, linvel = null, angvel = null) {
+    if (!pr?.body) return;
+    try {
+      const targetType = isKinematic ? RAPIER.RigidBodyType.KinematicPositionBased : RAPIER.RigidBodyType.Dynamic;
+      pr.body.setBodyType(targetType, true);
+      if (linvel) pr.body.setLinvel(linvel, true);
+      if (angvel) pr.body.setAngvel(angvel, true);
+    } catch (e) {
+      console.warn('[Physics] setPropKinematic fallback:', e.message);
+    }
   }
 
   isGrounded(body, halfHeight, radius) {

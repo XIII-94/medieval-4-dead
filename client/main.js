@@ -221,6 +221,7 @@ class GameClient {
     this.myAmmo = 36;
     this.myState = 'alive';
     this.myBlocking = false;
+    this.heldPropId = null;
     this.parryBuffUntil = 0;
     this._sendPerfectCounterPending = false;
     this.myHasShield = true;
@@ -1117,6 +1118,18 @@ class GameClient {
     }
     const dir = new THREE.Vector3();
     this.camera.getWorldDirection(dir);
+    if (type === 'pickup') {
+      this.net.sendAction({ type: 'pickup', propId: slot });
+      return;
+    }
+    if (type === 'drop') {
+      this.net.sendAction({ type: 'drop' });
+      return;
+    }
+    if (type === 'throw_prop' || (this.heldPropId && (type === 'melee' || type === 'ranged'))) {
+      this.net.sendAction({ type: 'throw', dir: [dir.x, dir.y, dir.z], throwSpeed: 12 });
+      return;
+    }
     if (type === 'ping') {
       const pPos = this.camera.position.clone().addScaledVector(dir, 14);
       this.net.sendAction({ type: 'ping', x: pPos.x, y: Math.max(1.2, pPos.y), z: pPos.z, label: 'Внимание!' });
@@ -1169,6 +1182,35 @@ class GameClient {
       if (gEl) gEl.textContent = `🪙 ${me.gold || 0}`;
       const fgEl = document.getElementById('forge-gold');
       if (fgEl) fgEl.textContent = `${me.gold || 0}`;
+
+      // T.3: синхронизация heldPropId, поиск ближайшего поднимаемого prop (<= 30 кг, <= 2 м) и #interact-hint
+      this.heldPropId = me.heldPropId || null;
+      this.input.heldPropId = this.heldPropId;
+      let bestPropId = null;
+      if (!this.heldPropId && me.state === 'alive' && snap.props) {
+        let bestD2 = 4.0;
+        for (const pr of snap.props) {
+          if (!pr.alive) continue;
+          const mass = CONFIG.DESTRUCTIBLES[pr.kind]?.mass || 0;
+          if (mass <= 0 || mass > 30) continue;
+          const dx = pr.x - me.x, dz = pr.z - me.z;
+          const d2 = dx * dx + dz * dz;
+          if (d2 < bestD2) { bestD2 = d2; bestPropId = pr.id; }
+        }
+      }
+      this.input.nearbyPropId = bestPropId;
+      const hintEl = document.getElementById('interact-hint');
+      if (hintEl) {
+        if (this.heldPropId) {
+          hintEl.textContent = '[E] Бросить · [ЛКМ] Кинуть';
+          hintEl.classList.remove('hidden');
+        } else if (bestPropId) {
+          hintEl.textContent = '[E] Взять';
+          hintEl.classList.remove('hidden');
+        } else {
+          hintEl.classList.add('hidden');
+        }
+      }
     }
 
     const obj = document.getElementById('objective-box');
@@ -1310,9 +1352,22 @@ class GameClient {
       } else {
         this.particles.spark(ev.x, ev.y, ev.z, { count: 22, color: 0xffe680, speed: 7, life: 0.45 });
       }
+    } else if (ev.kind === 'prop_hit') {
+      if (ev.propKind === 'powder_barrel') {
+        this.particles.spark(ev.x, ev.y, ev.z, { count: 4, color: 0xffaa33, speed: 3, life: 0.3 });
+      } else if (ev.propKind === 'barrel' || ev.propKind === 'crate') {
+        this.particles.spark(ev.x, ev.y, ev.z, { count: 5, color: 0xb08050, speed: 4, life: 0.4 });
+      }
+      const pMat = ev.propKind === 'powder_barrel' ? 'metal' : 'wood';
+      this.audio.playMeleeHit({ material: pMat, weight: 0.3, x: ev.x, y: ev.y, z: ev.z });
+      if (this.damageNumbersEnabled) {
+        this._spawnDamageNumber(ev.x, ev.y + 0.3, ev.z, ev.dmg, false, false);
+      }
+    } else if (ev.kind === 'prop_pickup' || ev.kind === 'prop_drop') {
+      this.audio.play3D(ev.thrown ? 'throw' : 'step', this.net.localPos.x, this.net.localPos.y, this.net.localPos.z);
     } else if (ev.kind === 'prop_break') {
       this.audio.play3D('break', ev.x, ev.y, ev.z);
-      this.particles.spark(ev.x, ev.y + 0.3, ev.z, { count: 30, color: 0x9c6e44, speed: 6.5, life: 0.55 });
+      this.particles.spark(ev.x, ev.y + 0.3, ev.z, { count: 30, color: ev.propKind === 'crate' ? 0x888888 : 0x9c6e44, speed: 6.5, life: 0.55 });
       if (ev.propKind === 'powder_barrel') {
         this.particles.spark(ev.x, ev.y + 0.4, ev.z, { count: 15, color: 0xff8822, speed: 8.0, life: 0.6 });
         this.feel.trigger('melee_heavy', { scale: 1.3 });
@@ -1731,7 +1786,8 @@ class GameClient {
     for (const pr of next.props) {
       const pm = this.propMeshes.get(pr.id);
       if (!pm) continue;
-      pm.visible = pr.alive;
+      const holder = next.players.find((pl) => pl.heldPropId === pr.id);
+      pm.visible = pr.alive && !(holder && holder.id === this.net.selfId && this.cameraMode === 'first');
       if (pr.alive) {
         const pPrev = prev.props?.find((q) => q.id === pr.id && q.alive) || pr;
         // WHY: B.2: быстрые props (> 5 м/с -> > 0.25 м за 50 мс) снапятся без лага, остальные плавно slerp/lerp
