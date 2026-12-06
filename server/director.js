@@ -31,6 +31,10 @@ export class AIDirector {
     this.relaxTimer = 0;
     this.ambientTimer = 2.5;
     this.bossSpawnedSegments = new Set();
+    this._specialTimers = {};
+    this._specialFirstSpawn = {};
+    this._specialFirstSpawnInit = false;
+    this._specialTickAccum = 0;
   }
 
   addNoise(amount) {
@@ -43,9 +47,9 @@ export class AIDirector {
   }
 
   pickZombieType(segmentIndex) {
-    const entries = Object.entries(CONFIG.ZOMBIES).filter(([key]) => {
-      if (key === 'executioner') return false;
-      if (segmentIndex === 0 && key === 'monk') return false;
+    const entries = Object.entries(CONFIG.ZOMBIES).filter(([key, zc]) => {
+      // WHY: SP-0: спец-зомби (executioner/monk/smoker) спавнятся только через _updateSpecialSpawns
+      if (zc.isSpecial || CONFIG.SPECIAL_ZOMBIES?.[key]) return false;
       return true;
     });
     const total = entries.reduce((sum, [, cfg]) => sum + cfg.weight, 0);
@@ -111,6 +115,13 @@ export class AIDirector {
       return;
     }
 
+    // SP-0.2: Контролируемый спавн спец-зомби (Tank / Witch / Smoker) раз в 0.5 с
+    this._specialTickAccum += dt;
+    if (this._specialTickAccum >= 0.5) {
+      this._specialTickAccum = 0;
+      this._updateSpecialSpawns(room, alivePlayers);
+    }
+
     // Босс Палач появляется один раз на сегментах 2+
     if (currentSeg >= 2 && !this.bossSpawnedSegments.has(currentSeg)) {
       this.bossSpawnedSegments.add(currentSeg);
@@ -153,6 +164,40 @@ export class AIDirector {
       this.ambientTimer = Math.max(2.2, this.rng.range(4.0, 7.5) / Math.max(0.25, effMult));
       const n = this.state === 'PEAK' ? this.rng.int(3, 5) : this.rng.int(1, 3);
       this._spawnRoomWave(room, leadPlayer, alivePlayers, currentSeg, n);
+    }
+  }
+
+  // WHY: SP-0.2: независимый менеджер спец-зомби с лимитами maxActive, firstSpawnAfterS и spawnCooldownS
+  _updateSpecialSpawns(room, alivePlayers) {
+    if (!CONFIG.SPECIAL_ZOMBIES || !alivePlayers || alivePlayers.length === 0) return;
+    const now = room.serverTime;
+    if (!this._specialFirstSpawnInit) {
+      this._specialFirstSpawnInit = true;
+      for (const type of Object.keys(CONFIG.SPECIAL_ZOMBIES)) {
+        this._specialFirstSpawn[type] = now;
+      }
+    }
+    const lead = alivePlayers[0];
+    for (const [type, cfg] of Object.entries(CONFIG.SPECIAL_ZOMBIES)) {
+      if (now - (this._specialFirstSpawn[type] || 0) < cfg.firstSpawnAfterS) continue;
+      if (now - (this._specialTimers[type] || 0) < cfg.spawnCooldownS) continue;
+      let active = 0;
+      for (const z of room.zombies.values()) {
+        if (z.type === type && z.hp > 0) active++;
+      }
+      if (active >= cfg.maxActive) continue;
+      const pos = this._findRoomSpawnPoint(room, lead, alivePlayers);
+      if (!pos) continue;
+      room.spawnZombie(type, pos.x, 1.1, pos.z);
+      this._specialTimers[type] = now;
+      room.broadcastEvent({
+        kind: 'special_spawn',
+        ztype: type,
+        hudName: cfg.hudName,
+        hudColor: cfg.hudColor,
+        sound: cfg.sound
+      });
+      console.log(`[Special] ${cfg.hudName} spawned at (${pos.x.toFixed(1)}, ${pos.z.toFixed(1)})`);
     }
   }
 

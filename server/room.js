@@ -255,7 +255,7 @@ export class GameRoom {
 
   handleAction(socketId, action) {
     const p = this.players.get(socketId);
-    if (!p || this.phase !== 'playing' || p.state === 'dead') return;
+    if (!p || this.phase !== 'playing' || p.state === 'dead' || p.state === 'grabbed') return;
     if (p.grabbedBy) return;
 
     if (action.type === 'pickup' && p.state === 'alive') this._tryPickup(p, action.propId);
@@ -961,7 +961,15 @@ export class GameRoom {
       z.grabbingPlayerId = null;
     }
 
-    if (knockback) {
+    // WHY: SP-2: попадание по пассивной Ведьме мгновенно пробуждает её; в ярости она иммунна к отбрасыванию
+    if (z.type === 'monk' && z._witchState !== 'enraged' && attackerId) {
+      z._witchState = 'enraged';
+      z._witchTarget = attackerId;
+      z._witchEnragedAt = this.serverTime;
+      this.broadcastEvent({ kind: 'witch_enrage', x: z.x, y: z.y, z: z.z });
+    }
+
+    if (knockback && !(z.type === 'monk' && z._witchState === 'enraged')) {
       const rb = this.physics.bodies.get(z.id);
       if (rb) rb.applyImpulse({ x: knockback.x, y: 1.5, z: knockback.z }, true);
     }
@@ -970,6 +978,17 @@ export class GameRoom {
       if (z.grabbingPlayerId) {
         const gp = this.players.get(z.grabbingPlayerId);
         if (gp) gp.grabbedBy = null;
+      }
+      if (z.type === 'smoker' && z._smoking) {
+        this._releaseSmoker(z, this.players.get(z._smoking));
+      }
+      if (z.type === 'executioner') {
+        this.broadcastEvent({ kind: 'tank_death', x: z.x, y: z.y, z: z.z });
+        for (const pl of this.players.values()) pl.gold = (pl.gold || 0) + 50;
+      } else if (z.type === 'monk') {
+        this.broadcastEvent({ kind: 'witch_death', x: z.x, y: z.y, z: z.z });
+      } else if (z.type === 'smoker') {
+        this.broadcastEvent({ kind: 'smoker_death', x: z.x, y: z.y, z: z.z });
       }
       if (att) { att.kills += 1; att.gold += (CONFIG.ZOMBIES[z.type]?.score || 10); }
       this.physics.removeBody(z.id);
@@ -1258,6 +1277,10 @@ export class GameRoom {
   }
 
   _updatePlayerMovement(p, dt, input) {
+    if (p.state === 'grabbed') {
+      p.vel.x = 0; p.vel.z = 0;
+      return;
+    }
     const P = CONFIG.PHYSICS;
     const scale = P.unitToMeter;
     const maxSpeed = P.sv_maxspeed * scale;
@@ -1509,6 +1532,11 @@ export class GameRoom {
     if (!target) return;
     z.targetId = target.id;
 
+    // WHY: SP-1/SP-2/SP-3: изолированные state-machine для Tank (executioner), Witch (monk) и Smoker
+    if (z.type === 'executioner') { this._updateZombieExecutioner(z, dt, target, rb); return; }
+    if (z.type === 'monk') { this._updateZombieMonk(z, dt, target, rb); return; }
+    if (z.type === 'smoker') { this._updateZombieSmoker(z, dt, target, rb); return; }
+
     const dx = target.x - z.x;
     const dz = target.z - z.z;
     const dist = Math.hypot(dx, dz) || 1;
@@ -1711,6 +1739,195 @@ export class GameRoom {
     }
   }
 
+  // WHY: SP-1: Tank (executioner) — 900 HP, мощный knockback-удар, метание камня каждые 6 с, ярость < 30% HP
+  _updateZombieExecutioner(z, dt, target, rb) {
+    const cfg = CONFIG.ZOMBIES.executioner;
+    const dx = target.x - z.x, dz = target.z - z.z;
+    const dist = Math.hypot(dx, dz) || 1;
+    const nx = dx / dist, nz = dz / dist;
+    z.yaw = Math.atan2(-nx, -nz);
+
+    const enraged = z.hp < z.maxHp * cfg.rageHpThreshold;
+    const speed = cfg.speed * (enraged ? cfg.rageSpeedMult : 1);
+    const dmg = Math.round(cfg.damage * (enraged ? cfg.rageDamageMult : 1));
+
+    if (enraged && !z._enragedBcast) {
+      z._enragedBcast = true;
+      this.broadcastEvent({ kind: 'tank_enrage', x: z.x, y: z.y, z: z.z });
+    }
+
+    z._cueCd = Math.max(0, (z._cueCd || 0) - dt);
+    if (dist < 26 && z._cueCd <= 0) {
+      z._cueCd = 2.4;
+      this.broadcastEvent({ kind: 'sound', sound: 'boss_step', x: z.x, y: z.y, z: z.z });
+    }
+
+    if (dist <= cfg.meleeRange) {
+      rb.setLinvel({ x: 0, y: rb.linvel().y, z: 0 }, true);
+      if (this.serverTime - (z._lastAttack || 0) > cfg.attackCooldown) {
+        z._lastAttack = this.serverTime;
+        this._damagePlayer(target, dmg, { x: nx * 8, z: nz * 8 });
+        target.vel.x += nx * 8;
+        target.vel.z += nz * 8;
+        this.broadcastEvent({ kind: 'tank_hit', x: z.x, y: z.y, z: z.z, targetId: target.id });
+      }
+    } else {
+      rb.setLinvel({ x: nx * speed, y: rb.linvel().y, z: nz * speed }, true);
+    }
+
+    const canThrow = this.serverTime - (z._lastThrow || 0) > cfg.throwInterval;
+    const inThrowRange = dist > cfg.meleeRange + 1.0 && dist < cfg.throwRange;
+    if (canThrow && inThrowRange) {
+      if (!z._throwWindup) {
+        z._throwWindup = this.serverTime;
+      } else if (this.serverTime - z._throwWindup > 0.4) {
+        z._throwWindup = 0;
+        z._lastThrow = this.serverTime;
+        this._spawnTankRock(z.x, z.y + 1.5, z.z, nx * cfg.throwSpeed, 4.0, nz * cfg.throwSpeed, cfg.throwDamage, z.id);
+        this.broadcastEvent({ kind: 'tank_throw', x: z.x, y: z.y + 1.5, z: z.z });
+      }
+    } else {
+      z._throwWindup = 0;
+    }
+  }
+
+  _spawnTankRock(x, y, z, vx, vy, vz, damage, ownerId) {
+    const id = `proj_${this.nextEntityId++}`;
+    this.projectiles.set(id, {
+      id, kind: 'tank_rock', ownerId, fromZombie: true, isThrowable: true, isTankRock: true,
+      x, y, z, vx, vy, vz, gravity: 11.5, damage, radius: 2.2, ttl: 4.0
+    });
+  }
+
+  // WHY: SP-2: Witch (monk) — пассивна до приближения (< 6 м) или урона, затем berserk на 1 цель без отбрасывания
+  _updateZombieMonk(z, dt, target, rb) {
+    const cfg = CONFIG.ZOMBIES.monk;
+    if (z._witchState === undefined) z._witchState = 'passive';
+
+    if (z._witchState === 'passive') {
+      rb.setLinvel({ x: 0, y: rb.linvel().y, z: 0 }, true);
+      for (const p of this.players.values()) {
+        if (p.state !== 'alive') continue;
+        if (dist2D(p.x, p.z, z.x, z.z) < cfg.triggerRadius) {
+          z._witchState = 'enraged';
+          z._witchTarget = p.id;
+          z._witchEnragedAt = this.serverTime;
+          this.broadcastEvent({ kind: 'witch_enrage', x: z.x, y: z.y, z: z.z });
+          break;
+        }
+      }
+      return;
+    }
+
+    if (z._witchState === 'enraged') {
+      const pt = this.players.get(z._witchTarget);
+      if (!pt || pt.state !== 'alive') {
+        z._witchState = 'fading';
+        z._witchFadeAt = this.serverTime;
+        return;
+      }
+      const dx = pt.x - z.x, dz = pt.z - z.z;
+      const dist = Math.hypot(dx, dz) || 1;
+      const nx = dx / dist, nz = dz / dist;
+      z.yaw = Math.atan2(-nx, -nz);
+      if (dist > cfg.meleeRange) {
+        rb.setLinvel({ x: nx * cfg.berserkSpeed, y: rb.linvel().y, z: nz * cfg.berserkSpeed }, true);
+      } else {
+        rb.setLinvel({ x: 0, y: rb.linvel().y, z: 0 }, true);
+        if (this.serverTime - (z._lastAttack || 0) > cfg.attackCooldown) {
+          z._lastAttack = this.serverTime;
+          this._damagePlayer(pt, cfg.berserkDamage);
+        }
+      }
+      return;
+    }
+
+    if (z._witchState === 'fading') {
+      rb.setLinvel({ x: 0, y: rb.linvel().y, z: 0 }, true);
+      if (this.serverTime - z._witchFadeAt > cfg.triggeredFadeS) {
+        this.physics.removeBody(z.id);
+        this.zombies.delete(z.id);
+      }
+    }
+  }
+
+  // WHY: SP-3: Smoker — захват языком на 20 м через прямой LOS, тащит 6 с с уроном 5 DPS, освобождение при смерти
+  _updateZombieSmoker(z, dt, target, rb) {
+    const cfg = CONFIG.ZOMBIES.smoker;
+    if (z._smoking) {
+      rb.setLinvel({ x: 0, y: rb.linvel().y, z: 0 }, true);
+      const victim = this.players.get(z._smoking);
+      if (!victim || victim.state === 'dead') {
+        this._releaseSmoker(z, victim);
+        return;
+      }
+      victim.hp -= cfg.tongueDPS * dt;
+      if (victim.hp <= 0) {
+        this._damagePlayer(victim, 1);
+        this._releaseSmoker(z, victim);
+        return;
+      }
+      const dx = z.x - victim.x, dz = z.z - victim.z;
+      const dist = Math.hypot(dx, dz) || 1;
+      z.yaw = Math.atan2(dx / dist, dz / dist);
+      if (dist > 1.5) {
+        victim.x += (dx / dist) * cfg.tonguePullSpeed * dt;
+        victim.z += (dz / dist) * cfg.tonguePullSpeed * dt;
+        const vRb = this.physics.bodies.get(victim.id);
+        if (vRb) vRb.setNextKinematicTranslation({ x: victim.x, y: victim.y, z: victim.z });
+      }
+      if (this.serverTime - (z._smokeStart || 0) > cfg.tongueDuration) {
+        this._releaseSmoker(z, victim);
+      }
+      return;
+    }
+
+    const dx = target.x - z.x, dz = target.z - z.z;
+    const dist = Math.hypot(dx, dz) || 1;
+    const nx = dx / dist, nz = dz / dist;
+    z.yaw = Math.atan2(-nx, -nz);
+    if (dist > cfg.meleeRange) {
+      rb.setLinvel({ x: nx * cfg.speed, y: rb.linvel().y, z: nz * cfg.speed }, true);
+    } else {
+      rb.setLinvel({ x: 0, y: rb.linvel().y, z: 0 }, true);
+    }
+
+    if (this.serverTime - (z._lastGrabTry || 0) > 3.0) {
+      z._lastGrabTry = this.serverTime;
+      if (target.state === 'alive' && dist < cfg.tongueRange && dist > cfg.meleeRange) {
+        const hit = this.physics.raycastStatic(
+          { x: z.x, y: z.y + 1.2, z: z.z },
+          { x: nx, y: 0, z: nz },
+          dist - 0.5,
+          rb
+        );
+        if (!hit || hit.meta.type === 'player') {
+          z._smoking = target.id;
+          z._smokeStart = this.serverTime;
+          target.state = 'grabbed';
+          target.grabbedBy = z.id;
+          target._smokerId = z.id;
+          this.broadcastEvent({
+            kind: 'smoker_grab', smokerId: z.id, victimId: target.id,
+            x: z.x, y: z.y, z: z.z, victimX: target.x, victimZ: target.z
+          });
+        }
+      }
+    }
+  }
+
+  _releaseSmoker(z, victim) {
+    const wasId = z._smoking;
+    z._smoking = 0;
+    z._smokeStart = 0;
+    if (victim) {
+      if (victim.state === 'grabbed') victim.state = 'alive';
+      victim.grabbedBy = null;
+      victim._smokerId = 0;
+    }
+    this.broadcastEvent({ kind: 'smoker_release', smokerId: z.id, victimId: wasId });
+  }
+
   _updateProjectiles(dt) {
     for (const [id, pr] of this.projectiles.entries()) {
       pr.ttl -= dt;
@@ -1813,6 +2030,15 @@ export class GameRoom {
   }
 
   _resolveAreaImpact(pr) {
+    if (pr.isTankRock) {
+      for (const pl of this.players.values()) {
+        if (pl.state === 'alive' && dist2D(pr.x, pr.z, pl.x, pl.z) <= (pr.radius || 2.2)) {
+          this._damagePlayer(pl, pr.damage);
+        }
+      }
+      this.broadcastEvent({ kind: 'tank_hit', x: pr.x, y: pr.y, z: pr.z });
+      return;
+    }
     if (pr.acid) {
       const fid = `fire_${this.nextEntityId++}`;
       this.fires.set(fid, { id: fid, x: pr.x, y: 0.08, z: pr.z, r: 3.0, burning: false, acid: true, ttl: 7.5, tickAccum: 0 });
@@ -1973,7 +2199,7 @@ export class GameRoom {
       zombies: [...this.zombies.values()].map((z) => ({
         id: z.id, type: z.type, x: +z.x.toFixed(2), y: +z.y.toFixed(2), z: +z.z.toFixed(2),
         yaw: +z.yaw.toFixed(2), hp: Math.ceil(z.hp), maxHp: z.maxHp,
-        burning: z.burning > 0, stunned: z.stunned > 0, grabbing: z.grabbingPlayerId,
+        burning: z.burning > 0, stunned: z.stunned > 0, grabbing: z.grabbingPlayerId || z._smoking || null, witchState: z._witchState || null,
         // WHY: Math.round(x*100)/100 — чистая арифметика без аллокации строк на 20 Гц
         attackWindup: z.windup > 0 ? Math.round(Math.min(1, 1 - z.windup / 0.36) * 100) / 100 : 0
       })),
