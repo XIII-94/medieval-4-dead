@@ -245,7 +245,6 @@ class GameClient {
     this._splinters = [];
     this._stuckArrows = [];
     this._stuckArrowLimit = 40;
-    this._smokerTongues = new Map();
     this._waterMeshes = [];
     this._mistMeshes = [];
     this._specialIncomingT = 0;
@@ -268,7 +267,8 @@ class GameClient {
     this._frustumT = 0;
     this.lastSnap = null;
 
-    this._initEngine();
+    this._engineReady = false;
+    this._enginePromise = this._initEngine();
     this._initNetworkAndUI();
   }
 
@@ -305,7 +305,11 @@ class GameClient {
       const maxAniso = this.renderer.capabilities?.getMaxAnisotropy?.() || 8;
       this.mats = createMaterialLibrary(maxAniso);
       // WHY: Ночная PMREM env-карта даёт реальные лунные и факельные блики на броне, оружии и воде
-      this.scene.environment = createNightEnvMap(this.renderer);
+      try {
+        this.scene.environment = createNightEnvMap(this.renderer);
+      } catch (envErr) {
+        console.warn('[PMREM] отключён на этом GPU:', envErr);
+      }
       this.bloodPool = new BloodDecalPool(this.scene);
       this.particles = new ParticleSystem(this.scene, (bx, bz) => this.bloodPool.spawn(bx, bz));
       this.input = new InputManager(this.canvas, (type, slot) => this._onLocalAction(type, slot), (ev) => this._onBowEvent(ev));
@@ -401,9 +405,11 @@ class GameClient {
       });
 
 
+      this._engineReady = true;
       this.lastFrame = performance.now();
       requestAnimationFrame((t) => this._loop(t));
     } catch (err) {
+      console.error('[InitEngine]', err);
       document.getElementById('fallback-reason').textContent = err.message;
       document.getElementById('fallback-screen').classList.remove('hidden');
     }
@@ -477,7 +483,17 @@ class GameClient {
 
     this.net = new NetClient({
       onRoomState: (state) => this._renderLobby(state),
-      onGameInit: ({ map }) => this._buildWorld(map),
+      onGameInit: async ({ map }) => {
+        try {
+          await this._enginePromise;
+          if (!this._engineReady) return;
+          this._buildWorld(map);
+        } catch (err) {
+          console.error('[BuildWorld]', err);
+          const le = document.getElementById('lobby-error');
+          if (le) le.textContent = `Ошибка загрузки карты: ${err.message}`;
+        }
+      },
       onSnapshot: (snap) => this._onSnapshot(snap),
       onEvent: (ev) => this._onServerEvent(ev),
       onChat: (msg) => this._appendChat(msg.sender, msg.text),
@@ -643,8 +659,6 @@ class GameClient {
     this._splinters = [];
     for (const a of this._stuckArrows) this._removeStuckArrow(a);
     this._stuckArrows = [];
-    for (const t of this._smokerTongues.values()) { this.scene.remove(t.mesh); t.mesh.geometry.dispose(); }
-    this._smokerTongues.clear();
     this._waterMeshes = [];
     this._mistMeshes = [];
 
@@ -1443,6 +1457,7 @@ class GameClient {
   }
 
   _onSnapshot(snap) {
+    if (!this._engineReady || !this.input) return;
     this.lastSnap = snap;
     const me = snap.players.find((p) => p.id === this.net.selfId);
     if (me) {
@@ -1585,6 +1600,7 @@ class GameClient {
   }
 
   _onServerEvent(ev) {
+    if (!this._engineReady) return;
     if (ev.kind === 'hit') {
       const mat = ev.material || (ev.dmg < 20 ? 'metal' : 'flesh');
       const weight = ev.weight ?? (this.myMeleeWeapon === 'axe' || this.myMeleeWeapon === 'mace' ? 0.85 : 0.45);
@@ -1777,23 +1793,8 @@ class GameClient {
       this._specialIncomingT = 1.0;
     } else if (ev.kind === 'witch_death') {
       this.audio.play3D('witch_cry', ev.x, ev.y, ev.z);
-      this.particles.spark(ev.x, ev.y + 1, ev.z, { count: 22, color: 0xcc33ff, speed: 6, life: 0.6 });
-    } else if (ev.kind === 'smoker_grab') {
-      this.audio.play3D('smoker_cough', ev.x, ev.y, ev.z);
-      if (ev.victimId === this.net.selfId) {
-        this._showBanner('ВАС СХВАТИЛ ДЫМ!', '#8844ff');
-        this._specialIncomingT = 1.2;
-      } else {
-        this._showBanner('СОЮЗНИКА СХВАТИЛ ДЫМ!', '#8844ff');
-      }
-      this._spawnSmokerTongue(ev.smokerId, ev.victimId);
-    } else if (ev.kind === 'smoker_release') {
-      this.audio.play3D('smoker_release', this.net.localPos.x, 1, this.net.localPos.z);
-      this._removeSmokerTongue(ev.smokerId);
-    } else if (ev.kind === 'smoker_death') {
-      this.audio.play3D('smoker_cough', ev.x, ev.y, ev.z);
-      this.particles.smoke(ev.x, ev.y + 1, ev.z, { count: 18, rise: 1.8 });
-      this._removeSmokerTongue(ev.smokerId);
+      this.particles.spark(ev.x, ev.y + 1, ev.z, { count: ev.fading ? 12 : 22, color: 0xcc33ff, speed: 6, life: 0.6 });
+      if (!ev.fading) this._showBanner('ВЕДЬМА ПОВЕРЖЕНА!', '#cc33ff');
     } else if (ev.kind === 'ability') {
       this._showBanner(`⚡ ${ev.name.toUpperCase()}!`);
       this.audio.play3D(ev.cls === 'swordsman' ? 'horn' : 'melee', ev.x, ev.y, ev.z);
@@ -1847,25 +1848,6 @@ class GameClient {
       }
       document.getElementById('end-screen').classList.remove('hidden');
     }
-  }
-
-  _spawnSmokerTongue(smokerId, victimId) {
-    this._removeSmokerTongue(smokerId);
-    const geo = new THREE.CylinderGeometry(0.035, 0.035, 1, 6);
-    geo.rotateX(Math.PI / 2);
-    const mat = new THREE.MeshBasicMaterial({ color: 0xaa3366 });
-    const mesh = new THREE.Mesh(geo, mat);
-    this.scene.add(mesh);
-    this._smokerTongues.set(smokerId, { mesh, victimId });
-  }
-
-  _removeSmokerTongue(smokerId) {
-    const entry = this._smokerTongues.get(smokerId);
-    if (!entry) return;
-    this.scene.remove(entry.mesh);
-    entry.mesh.geometry?.dispose();
-    entry.mesh.material?.dispose();
-    this._smokerTongues.delete(smokerId);
   }
 
   // WHY: B3.2: прикрепляем застрявшую стрелу к кости зомби, propMesh или стене с переводом позиции и ориентации в локальную систему
@@ -2307,25 +2289,6 @@ class GameClient {
       if (zNext.type === 'monk' && mesh.userData?.rig?.head) {
         mesh.userData.rig.head.rotation.x = zNext.witchState === 'passive' ? 0.45 : 0;
       }
-      if (zNext.type === 'smoker' && Math.random() < 0.06) {
-        this.particles.smoke(mesh.position.x, mesh.position.y + 1.1, mesh.position.z, { count: 1, rise: 0.9 });
-      }
-      const tongue = this._smokerTongues.get(zNext.id);
-      if (tongue) {
-        const vp = next.players.find((pl) => pl.id === tongue.victimId);
-        if (vp && vp.state === 'grabbed') {
-          const sx = mesh.position.x, sy = mesh.position.y + 1.2, sz = mesh.position.z;
-          const vx = vp.id === this.net.selfId ? this.net.localPos.x : vp.x;
-          const vy = (vp.id === this.net.selfId ? this.net.localPos.y : vp.y) + 0.6;
-          const vz = vp.id === this.net.selfId ? this.net.localPos.z : vp.z;
-          const len = Math.hypot(vx - sx, vy - sy, vz - sz) || 0.1;
-          tongue.mesh.position.set((sx + vx) * 0.5, (sy + vy) * 0.5, (sz + vz) * 0.5);
-          tongue.mesh.scale.set(1, 1, len);
-          tongue.mesh.lookAt(vx, vy, vz);
-        } else {
-          this._removeSmokerTongue(zNext.id);
-        }
-      }
       // WHY: Ближних (< 25 м) анимируем всегда (они рядом и слышны), дальних вне кадра скрываем и пропускаем animateCharacter
       if (mesh.position.distanceTo(this.camera.position) > 25 && !this._frustum.containsPoint(mesh.position)) {
         mesh.visible = false;
@@ -2718,9 +2681,6 @@ class GameClient {
     }
     if (this._specialIncomingT > 0) {
       this._specialIncomingT = Math.max(0, this._specialIncomingT - rawDt);
-      if (this.postPass?.uniforms?.uDamage) {
-        this.postPass.uniforms.uDamage.value = Math.max(this.postPass.uniforms.uDamage.value || 0, (this._specialIncomingT / 1.5) * 0.35);
-      }
     }
 
     if (this.playing) {
@@ -2768,7 +2728,11 @@ class GameClient {
     this.particles.update(visDt, this.camera.quaternion);
 
     this.damageFlash = Math.max(0, this.damageFlash - rawDt * 2.0);
-    this.postPass.uniforms.uDamage.value = this.damageFlash;
+    // WHY: БЛОК 5.2: объединяем damageFlash и special_spawn пульс через Math.max, чтобы красный не моргал дважды
+    const incomingPulse = this._specialIncomingT > 0
+      ? Math.abs(Math.sin(now * 0.01)) * 0.3 * Math.max(0, this._specialIncomingT / 1.5)
+      : 0;
+    this.postPass.uniforms.uDamage.value = Math.max(this.damageFlash, incomingPulse);
     this.postPass.uniforms.uLowHp.value = this.lowHpFactor;
     try {
       this.composer.render();
