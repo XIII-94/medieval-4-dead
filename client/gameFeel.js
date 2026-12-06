@@ -26,6 +26,8 @@ export class GameFeelManager {
     this._hsHoldDur = 0;
     this._hsTargetScale = 1.0;
     this._lastHitStopAt = -1000;
+    this._parryFreezeT = 0;
+    this._parryFreezeScale = 0.15;
 
     // Фиксированный пул из 6 слотов camera shake (нулевые аллокации в кадре)
     this._shakes = Array.from({ length: 6 }, () => ({
@@ -119,6 +121,11 @@ export class GameFeelManager {
     if (opts.weapon) this.triggerRecoil(opts.weapon);
   }
 
+  triggerParryFreeze(duration = 0.12, scale = 0.15) {
+    this._parryFreezeT = duration;
+    this._parryFreezeScale = scale;
+  }
+
   triggerRecoil(weaponType) {
     const r = CONFIG.FEEL.recoil[weaponType] || CONFIG.FEEL.recoil.sword;
     this.springK = r.k;
@@ -150,6 +157,16 @@ export class GameFeelManager {
       }
     } else {
       this.timeScale = 1.0;
+    }
+
+    // D-1: Parry freeze работает поверх hit-stop через min(), не перезаписывая плавное восстановление
+    if (this._parryFreezeT > 0) {
+      // WHY: dt здесь — rawDt (реальное время), чтобы parry freeze не замедлял сам себя
+      this._parryFreezeT -= dt;
+      this.timeScale = Math.min(this.timeScale, this._parryFreezeScale);
+      if (this._parryFreezeT <= 0) {
+        this._parryFreezeT = 0;
+      }
     }
 
     // 2. Обновление Camera Shake (Perlin 1D + суммирование + лимит амплитуды 0.06)

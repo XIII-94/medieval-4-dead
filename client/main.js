@@ -220,6 +220,7 @@ class GameClient {
     this.myState = 'alive';
     this.myBlocking = false;
     this.parryBuffUntil = 0;
+    this._sendPerfectCounterPending = false;
     this.myHasShield = true;
     this.myClass = 'swordsman';
     this.cameraMode = 'first';
@@ -250,7 +251,7 @@ class GameClient {
     this.activePings = [];
     this._frustum = new THREE.Frustum();
     this._ikRaycaster = new THREE.Raycaster();
-    this._ikRaycaster.far = 3.0;
+    this._ikRaycaster.far = 5.0;
     this._projScreen = new THREE.Matrix4();
     this._frustumT = 0;
     this.lastSnap = null;
@@ -662,12 +663,17 @@ class GameClient {
             const mInst = new THREE.InstancedMesh(mGeo, this.mats.stone, bxList.length);
             mInst.castShadow = true;
             mInst.receiveShadow = true;
+            const instCol = new THREE.Color();
             for (let i = 0; i < bxList.length; i++) {
               tmpMat.makeTranslation(w.x + bxList[i], w.y + w.sy / 2 + 0.5, w.z);
               mInst.setMatrixAt(i, tmpMat);
+              // WHY: E-2: индивидуальный оттенок на каждый зубец убирает визуальное «клонирование» InstancedMesh
+              const shade = 0.85 + (((i * 37 + Math.round(w.z)) % 15) / 100);
+              mInst.setColorAt(i, instCol.setRGB(shade, shade, shade));
             }
             mInst.instanceMatrix.needsUpdate = true;
             mInst.instanceMatrix.setUsage(THREE.StaticDrawUsage);
+            if (mInst.instanceColor) mInst.instanceColor.needsUpdate = true;
             this.scene.add(mInst);
             this.decorMeshes.push(mInst);
           }
@@ -763,7 +769,8 @@ class GameClient {
       this.decorMeshes.push(sea, ship);
     }
 
-    console.log('[IK] colliders:', this.colliderMeshes.length, '— foot IK требует, чтобы пол был в этом массиве');
+    const instancedColliders = this.colliderMeshes.filter((m) => m.isInstancedMesh);
+    console.log('[IK] colliders:', this.colliderMeshes.length, '| floor isMesh:', Boolean(this.colliderMeshes[0]?.isMesh && !this.colliderMeshes[0]?.isInstancedMesh), '| InstancedMesh:', instancedColliders.length);
     this._applyGarnish(map);
   }
 
@@ -860,15 +867,20 @@ class GameClient {
           const jz = (Math.max(az0, bz0) + Math.min(az1, bz1)) * 0.5;
           const rotA = a.sx > a.sz ? 0 : Math.PI * 0.5;
           const rotB = b.sx > b.sz ? 0 : Math.PI * 0.5;
-          for (const ry of [rotA, rotB]) {
-            dummy.position.set(jx, 0.3, jz);
-            dummy.rotation.set(0, ry, 0);
-            dummy.scale.set(1, 1, 1);
-            dummy.updateMatrix();
-            mossMatrices.push(dummy.matrix.clone());
+          // WHY: Детерминированный хеш от координат стыка даёт одинаковый декор (30% углов) у всех игроков в коопе
+          const hMoss = Math.abs(Math.sin(jx * 12.9898 + jz * 78.233) * 43758.5453) % 1;
+          if (hMoss < 0.3) {
+            for (const ry of [rotA, rotB]) {
+              dummy.position.set(jx, 0.2, jz);
+              dummy.rotation.set(0, ry, 0);
+              dummy.scale.set(1, 1, 1);
+              dummy.updateMatrix();
+              mossMatrices.push(dummy.matrix.clone());
+            }
           }
           const minSy = Math.min(a.sy, b.sy);
-          if (minSy > 3.0 && Math.random() < 0.3) {
+          const hWeb = Math.abs(Math.sin(jx * 39.346 + jz * 11.135) * 24634.6345) % 1;
+          if (minSy > 3.0 && hWeb < 0.3) {
             dummy.position.set(jx, minSy - 0.35, jz);
             dummy.rotation.set(0, rotA + Math.PI * 0.25, 0);
             dummy.scale.set(1, 1, 1);
@@ -882,12 +894,14 @@ class GameClient {
     if (mossMatrices.length > 0) {
       const mossGeo = new THREE.PlaneGeometry(0.4, 0.6);
       const mossMat = new THREE.MeshBasicMaterial({
-        map: createMossTexture(), transparent: true, opacity: 0.7, depthWrite: false, side: THREE.DoubleSide
+        map: createMossTexture(), alphaTest: 0.5, transparent: false, depthWrite: true, side: THREE.DoubleSide
       });
       const mossInst = new THREE.InstancedMesh(mossGeo, mossMat, mossMatrices.length);
       for (let i = 0; i < mossMatrices.length; i++) mossInst.setMatrixAt(i, mossMatrices[i]);
       mossInst.instanceMatrix.needsUpdate = true;
       mossInst.instanceMatrix.setUsage(THREE.StaticDrawUsage);
+      // WHY: E-3: отключаем frustum culling у InstancedMesh мха, чтобы он не исчезал при повороте камеры
+      mossInst.frustumCulled = false;
       this.scene.add(mossInst);
       this.decorMeshes.push(mossInst);
     }
@@ -895,12 +909,13 @@ class GameClient {
     if (webMatrices.length > 0) {
       const webGeo = new THREE.PlaneGeometry(0.5, 0.5);
       const webMat = new THREE.MeshBasicMaterial({
-        map: createCobwebTexture(), transparent: true, opacity: 0.55, depthWrite: false, side: THREE.DoubleSide
+        map: createCobwebTexture(), alphaTest: 0.5, transparent: false, depthWrite: true, side: THREE.DoubleSide
       });
       const webInst = new THREE.InstancedMesh(webGeo, webMat, webMatrices.length);
       for (let i = 0; i < webMatrices.length; i++) webInst.setMatrixAt(i, webMatrices[i]);
       webInst.instanceMatrix.needsUpdate = true;
       webInst.instanceMatrix.setUsage(THREE.StaticDrawUsage);
+      webInst.frustumCulled = false;
       this.scene.add(webInst);
       this.decorMeshes.push(webInst);
     }
@@ -1098,8 +1113,8 @@ class GameClient {
         this.fpRig.userData.swingPhase = 0.001;
       }
     }
-    const perfectCounter = type === 'melee' && performance.now() < this.parryBuffUntil;
-    if (perfectCounter) this.parryBuffUntil = 0;
+    const perfectCounter = type === 'melee' && (this._sendPerfectCounterPending || performance.now() < this.parryBuffUntil);
+    if (perfectCounter) { this._sendPerfectCounterPending = false; this.parryBuffUntil = 0; }
     this.net.sendAction({
       type, slot, heavy: slot === 'heavy', perfectCounter,
       origin: [this.net.localPos.x, this.net.localPos.y + 0.6, this.net.localPos.z],
@@ -1257,13 +1272,26 @@ class GameClient {
       this.particles.smoke(ev.x, ev.y + 1, ev.z, { count: 12, rise: 2.2 });
       this.particles.fireWisp(ev.x, ev.y + 1, ev.z, { count: 10 });
     } else if (ev.kind === 'parry' || ev.kind === 'perfect_block') {
-      this.audio.playParry(ev.x, ev.y, ev.z);
-      this.audio.play3D('parry_perfect', ev.x, ev.y, ev.z);
-      this.particles.spark(ev.x, ev.y, ev.z, { count: 22, color: 0xffe680, speed: 7, life: 0.45 });
+      // WHY: D-2: определяем perfect строго по серверному событию perfect_block; D-3: не смешиваем два звона
+      const perfect = ev.kind === 'perfect_block';
+      if (perfect) {
+        this.audio.play3D('parry_perfect', ev.x, ev.y, ev.z);
+      } else {
+        this.audio.playParry(ev.x, ev.y, ev.z);
+      }
       if (ev.playerId === this.net.selfId) {
-        this.parryBuffUntil = performance.now() + 800;
-        this.feel.trigger('parry_perfect');
-        this._showBanner('ИДЕАЛЬНОЕ ПАРИРОВАНИЕ! Контр-удар ×1.8!');
+        this.feel.trigger('parry');
+        if (perfect) {
+          this.feel.triggerParryFreeze(0.12, 0.15);
+          this._sendPerfectCounterPending = true;
+          this.particles.spark(ev.x, ev.y, ev.z, { count: 30, color: 0xffe680, speed: 8, life: 0.55 });
+          this._showBanner('ИДЕАЛЬНОЕ ПАРИРОВАНИЕ!');
+        } else {
+          this.particles.spark(ev.x, ev.y, ev.z, { count: 22, color: 0xffe680, speed: 7, life: 0.45 });
+          this._showBanner('ПАРИРОВАНИЕ!');
+        }
+      } else {
+        this.particles.spark(ev.x, ev.y, ev.z, { count: 22, color: 0xffe680, speed: 7, life: 0.45 });
       }
     } else if (ev.kind === 'explosion') {
       this._lastExplosion.x = ev.x; this._lastExplosion.z = ev.z; this._lastExplosion.t = performance.now();
@@ -1523,6 +1551,16 @@ class GameClient {
       if (!activeP.has(id)) { this.scene.remove(m); this.playerMeshes.delete(id); }
     }
 
+    // WHY: Ограничиваем raycast foot IK максимум 4 ближайшими зомби в радиусе 10 м, удерживая кадр < 1 мс при орде
+    const ikZombieIds = new Set(
+      next.zombies
+        .map((z) => ({ z, d2: (z.x - this.net.localPos.x) ** 2 + (z.z - this.net.localPos.z) ** 2 }))
+        .filter((o) => o.d2 < 100)
+        .sort((a, b) => a.d2 - b.d2)
+        .slice(0, 4)
+        .map((o) => o.z.id)
+    );
+
     const activeZ = new Set();
     for (const zNext of next.zombies) {
       activeZ.add(zNext.id);
@@ -1588,7 +1626,7 @@ class GameClient {
         dt,
         this.camera.position
       );
-      if (dist2 < 100 && !zRig?.death && !zRig?.rolling) {
+      if (ikZombieIds.has(zNext.id) && !zRig?.death && !zRig?.rolling) {
         applyFootIK(mesh, zRig, this._ikRaycaster, this.colliderMeshes, dt);
       }
       if (zNext.burning && Math.random() < 0.25) {

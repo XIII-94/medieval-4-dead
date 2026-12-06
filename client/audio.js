@@ -616,6 +616,16 @@ export class AudioSystem {
     this._releaseVoice(v, 0.45);
   }
 
+  // WHY: Отдельный высокий аккорд для идеального парирования (< 0.35 с) с повышенным ревербом (wet 0.6)
+  playParryPerfect(x, y, z) {
+    const v = this._acquireVoice(x, y, z, { refDist: 5, maxDist: 60, dry: 0.55, wet: 0.6 });
+    if (!v) return;
+    const t0 = this.ctx.currentTime;
+    this._playTone(t0, v, 'sine', 2400, 4800, 0.2, 0.28);
+    this._playTone(t0, v, 'triangle', 1200, 2400, 0.18, 0.2);
+    this._releaseVoice(v, 0.24);
+  }
+
   playZombieDeath(type, x, y, z) {
     const v = this._acquireVoice(x, y, z, { refDist: 4, maxDist: 48, dry: 0.7, wet: 0.3 });
     if (!v) return;
@@ -701,15 +711,7 @@ export class AudioSystem {
   play3D(kind, x, y, z, opts = {}) {
     if (kind === 'bow_draw') { this.playBowDraw(x, y, z, opts.charge || 0); return; }
     if (kind === 'step') { this.playFootstep(x, y, z, opts.surface || 'dirt'); return; }
-    if (kind === 'parry_perfect') {
-      const vp = this._acquireVoice(x, y, z, { refDist: 5, maxDist: 60, dry: 0.55, wet: 0.6 });
-      if (!vp) return;
-      const t0 = this.ctx.currentTime;
-      this._playTone(t0, vp, 'sine', 2400, 4800, 0.2, 0.28);
-      this._playTone(t0, vp, 'triangle', 1200, 2400, 0.16, 0.18);
-      this._releaseVoice(vp, 0.24);
-      return;
-    }
+    if (kind === 'parry_perfect') { this.playParryPerfect(x, y, z); return; }
     if (kind !== 'horn' && !this._allowSound(kind, 80)) return;
     const v = this._acquireVoice(x, y, z, {
       refDist: kind === 'horn' ? 14 : 4,

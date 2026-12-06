@@ -611,6 +611,15 @@ export function updatePlayerWeapon(mesh, weaponId, category = 'melee', mats = SH
   if (!rig || (rig.currentWeapon === weaponId && rig.currentCategory === category)) return;
   rig.currentWeapon = weaponId;
   rig.currentCategory = category;
+  // WHY: dispose только тех материалов, что НЕ из SHARED_MATS, иначе сломаем стены/бочки/другие оружия
+  const sharedMats = new Set(Object.values(SHARED_MATS));
+  rig.weaponMount.traverse((child) => {
+    if (!child.isMesh) return;
+    child.geometry?.dispose();
+    if (child.material && !sharedMats.has(child.material)) {
+      child.material.dispose();
+    }
+  });
   rig.weaponMount.clear();
   const nextMesh = createWeaponMesh(category, weaponId, mats) || createWeaponModel(weaponId);
   rig.weaponMount.add(nextMesh);
@@ -664,7 +673,7 @@ export function triggerFlinch(mesh, amount = 1.0, opts = {}) {
 // WHY: Плавный коллапс тела (0.85 с) перед передачей в ZombieCorpseManager без рывка позы и без setTimeout
 export function triggerDeath(mesh, opts = {}) {
   const rig = mesh?.userData?.rig;
-  if (!rig) return;
+  if (!rig || rig.death) return;
   rig.death = {
     t: 0,
     dur: 0.85,
@@ -692,19 +701,27 @@ export function clearBloodDecals(mesh) {
     const d = rig.bloodDecals[i];
     d.parent?.remove(d);
     d.geometry.dispose();
+    if (d.material && d.material !== SHARED_MATS.bloodDecal) d.material.dispose();
   }
   rig.bloodDecals.length = 0;
 }
 
-// WHY: Накопительные кровяные пятна (до 6 шт.) только на игроках и Палаче; проецируем на rig.chest (THREE.Mesh) в его локальной системе
+// WHY: Накопительные кровяные пятна (до 6 шт.) только на игроках и Палаче; поддерживаем и Mesh, и Group chest
 export function applyBloodDecal(mesh, hitPoint, hitNormal, severity = 1) {
   const rig = mesh?.userData?.rig;
-  const target = rig?.chest;
-  if (!rig?.bloodDecals || !target || !target.isMesh || !target.geometry) return;
+  if (!rig?.bloodDecals) return;
+  let target = rig.chest;
+  if (!target) return;
+  if (!target.isMesh) {
+    // WHY: C-2: если chest — THREE.Group, ищем первый дочерний Mesh с геометрией
+    target = target.children.find((c) => c.isMesh && c.geometry);
+  }
+  if (!target?.geometry) return;
   if (rig.bloodDecals.length >= 6) {
     const old = rig.bloodDecals.shift();
     old.parent?.remove(old);
     old.geometry.dispose();
+    if (old.material && old.material !== SHARED_MATS.bloodDecal) old.material.dispose();
   }
   target.updateWorldMatrix(true, false);
   let orientation;
@@ -722,7 +739,10 @@ export function applyBloodDecal(mesh, hitPoint, hitNormal, severity = 1) {
   const geo = new DecalGeometry(target, hitPoint, orientation, _decalSize);
   _decalInvMat.copy(target.matrixWorld).invert();
   geo.applyMatrix4(_decalInvMat);
-  const decal = new THREE.Mesh(geo, SHARED_MATS.bloodDecal);
+  // WHY: C-6: ступенчатый polygonOffsetFactor предотвращает z-fighting при наложении до 6 пятен
+  const mat = SHARED_MATS.bloodDecal.clone();
+  mat.polygonOffsetFactor = -4 - rig.bloodDecals.length * 0.1;
+  const decal = new THREE.Mesh(geo, mat);
   target.add(decal);
   rig.bloodDecals.push(decal);
 }
@@ -885,8 +905,10 @@ export function createZombieMesh(type) {
   hpBar.visible = false;
   root.add(hpBar);
 
-  // WHY: Центр капсулы зомби ~1.03 м; -0.37*scale прижимает ступни к полу вместо парения на +0.19 м
-  root.position.y = -0.37 * scale;
+  // WHY: baseRootY вычисляется от реальной длины ноги, чтобы соотношение baseRootY/legLen не плыло от scale
+  const legLen = (legL.upper.userData.length || 0.36 * scale) + (legL.lower.userData.length || 0.36 * scale);
+  const baseRootY = -(legLen / 2) - 0.04;
+  root.position.y = baseRootY;
 
   // Пакет 1.2: вариативность роста ±12% и наклона корпуса ±0.15 рад
   const heightScale = 0.88 + seed * 0.24;
@@ -916,7 +938,7 @@ export function createZombieMesh(type) {
     swingTrailHead: 0,
     eyeMat, eyes: [eyeL, eyeR], skinMat, helmet, skirt,
     cape: skirt ? { bone: skirt, state: { angle: 0, vel: 0, ax: 0, velX: 0 } } : null,
-    flashMeshes, detailObjects: safeDetails, baseTorsoY, baseTorsoScaleY: torso.scale.y, baseLeanOffset,
+    flashMeshes, detailObjects: safeDetails, baseTorsoY, baseTorsoScaleY: torso.scale.y, baseRootY, baseLeanOffset,
     isZombie: true, type, scale,
     walkPhase: Math.random() * Math.PI * 2,
     swingPhase: 0, swingActive: false, swingSpeedMult: 1.0,
@@ -1290,7 +1312,8 @@ export function animateCharacter(mesh, state, dt, cameraPos = null, onStep = nul
     }
   } else {
     const canPlayerIdle = !state.isSelf && inIdle && !isDowned && !state.rolling && !rig.swingActive
-      && !state.blocking && !(state.drawing > 0) && (state.weaponMode === 'melee' || state.weaponMode === undefined);
+      && !state.blocking && !(state.drawing > 0) && rig.currentCategory === 'melee'
+      && (state.weaponMode === 'melee' || state.weaponMode === undefined);
     if (canPlayerIdle) {
       if (rig._idleVariant === 0) {
         rig.armR.upper.rotation.y = Math.sin(nowSec * 0.4) * 0.2;
@@ -1386,8 +1409,15 @@ export function applyFootIK(mesh, rig, raycaster, colliderMeshes, dt) {
     _ikRayOrigin.set(_ikFootPos.x, _ikFootPos.y + 0.55, _ikFootPos.z);
     raycaster.set(_ikRayOrigin, _ikDown);
     const hits = raycaster.intersectObjects(colliderMeshes, false);
-    const groundY = hits.length > 0 ? hits[0].point.y : (rig._lastGroundY ?? 0);
-    rig._lastGroundY = groundY;
+    let groundY;
+    if (hits.length > 0) {
+      groundY = hits[0].point.y;
+      rig._lastGroundY = groundY;
+    } else {
+      // WHY: Без коллайдера под ногой не «прилипаем» к прошлому полу, а следуем за телом в воздухе
+      const baseRootY = rig.baseRootY ?? (rig.isZombie ? -0.37 * (rig.scale || 1) : -0.41);
+      groundY = mesh.position.y - baseRootY;
+    }
 
     // delta > 0 означает, что стопа выше пола (нужно выпрямить); delta < 0 — стопа ниже пола (согнуть колено)
     const deltaY = _ikFootPos.y - groundY;
