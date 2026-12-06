@@ -580,6 +580,7 @@ class GameClient {
       document.getElementById('lobby-screen').classList.add('hidden');
       document.getElementById('end-screen').classList.add('hidden');
       document.getElementById('hud').classList.remove('hidden');
+      document.activeElement?.blur?.();
     }
   }
 
@@ -659,7 +660,8 @@ class GameClient {
           if (g.tiles[r * g.cols + c] !== 0 || !isNearFloor(c, r)) continue;
           const cx = g.originX + (c + 0.5) * CELL;
           const cz = g.originZ + (r + 0.5) * CELL;
-          if (r >= 9 && r <= 13 && c >= 13 && c <= 21) bridgeWallCells.push({ cx, cz });
+          const bi = map.bridgeInfo;
+          if (bi && r >= bi.r1 - 1 && r <= bi.r2 + 1 && c >= bi.c1 - 1 && c <= bi.c2 + 1) bridgeWallCells.push({ cx, cz });
           else if (r >= 8 && r < 18) woodCells.push({ cx, cz });
           else stoneCells.push({ cx, cz });
         }
@@ -734,7 +736,7 @@ class GameClient {
       this.scene.add(inst);
       this.decorMeshes.push(inst);
     };
-    emitFloor(stoneRooms, this.mats.stone);
+    emitFloor(stoneRooms, this.mats.roof);
     emitFloor(woodRooms, this.mats.wood);
   }
 
@@ -796,7 +798,7 @@ class GameClient {
       this.decorMeshes.push(inst);
     };
     emitInst(beamMats, new THREE.BoxGeometry(1, 0.24, 0.26), this.mats.wood);
-    emitInst(pillarMats, new THREE.BoxGeometry(0.46, WALL_H, 0.46), this.mats.stone);
+    emitInst(pillarMats, new THREE.BoxGeometry(0.46, WALL_H, 0.46), this.mats.roof);
     emitInst(bannerMats, new THREE.BoxGeometry(0.75, 1.55, 0.08), new THREE.MeshStandardMaterial({ color: 0x7c1a1a, roughness: 0.85 }));
   }
 
@@ -1709,7 +1711,9 @@ class GameClient {
     const now = performance.now();
     for (let i = this._stuckArrows.length - 1; i >= 0; i--) {
       const a = this._stuckArrows[i];
-      if (!a.mesh || !a.mesh.parent) {
+      let root = a.mesh;
+      while (root && root.parent) root = root.parent;
+      if (!a.mesh || root !== this.scene) {
         this._removeStuckArrow(a);
         this._stuckArrows.splice(i, 1);
         continue;
@@ -2207,7 +2211,7 @@ class GameClient {
         this.fireMeshes.set(f.id, m);
       }
       m.position.set(f.x, f.y, f.z);
-      m.material = f.burning ? this.mats.fire : this.mats.oil;
+      if (!f.acid) m.material = f.burning ? this.mats.fire : this.mats.oil;
       if (f.burning && Math.random() < 0.35) {
         this.particles.fireWisp(f.x + (Math.random() - 0.5) * f.r, 0.2, f.z + (Math.random() - 0.5) * f.r, { count: 1 });
       }
@@ -2408,14 +2412,21 @@ class GameClient {
     this.postPass.uniforms.uTime.value = elapsed;
 
     if (this.playing) {
-      const sample = this.input.sample();
-      sample.rangedDrawing = this.bowDrawing;
-      this.net.sendInput(sample, rawDt);
-      const interp = this.net.getInterpolatedState();
-      if (interp) this._syncSceneFromInterp(interp, visDt);
-      this._updateBowAndReticle(visDt);
-      this._updateCameraAndLights(visDt);
-      this._updateWorldMarkers();
+      try {
+        const sample = this.input.sample();
+        sample.rangedDrawing = this.bowDrawing;
+        this.net.sendInput(sample, rawDt);
+        const interp = this.net.getInterpolatedState();
+        if (interp) this._syncSceneFromInterp(interp, visDt);
+        this._updateBowAndReticle(visDt);
+        this._updateCameraAndLights(visDt);
+        this._updateWorldMarkers();
+      } catch (err) {
+        if (!this._lastLoopErr || now - this._lastLoopErr > 2000) {
+          this._lastLoopErr = now;
+          console.error('[GameClient._loop]', err);
+        }
+      }
     } else if (this.menuGroup) {
       // Кинематографичный облёт деревни на фоне главного меню
       this.menuOrbitAngle += rawDt * 0.14;

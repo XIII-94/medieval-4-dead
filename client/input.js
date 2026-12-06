@@ -22,7 +22,8 @@ export class InputManager {
     this.meleeHoldStart = 0;
     this.sensitivity = Math.max(0.3, Math.min(3.0, parseFloat(localStorage.getItem('m4d_sensitivity')) || 1.0));
     this.joyVec = { x: 0, y: 0 };
-    this.isTouch = 'ontouchstart' in window || navigator.maxTouchPoints > 0;
+    // WHY: На ноутбуках Windows с сенсорным экраном maxTouchPoints > 0, поэтому проверяем coarse pointer
+    this.isTouch = Boolean(window.matchMedia && window.matchMedia('(pointer: coarse)').matches);
 
     this._bindDesktop();
     if (this.isTouch) this._bindMobile();
@@ -78,8 +79,9 @@ export class InputManager {
 
   _bindDesktop() {
     this.canvas.addEventListener('click', () => {
-      if (!this.isTouch && document.pointerLockElement !== this.canvas) {
-        this.canvas.requestPointerLock?.();
+      document.activeElement?.blur?.();
+      if (document.pointerLockElement !== this.canvas) {
+        try { this.canvas.requestPointerLock?.(); } catch {}
       }
     });
     document.addEventListener('pointerlockchange', () => {
@@ -115,7 +117,7 @@ export class InputManager {
       if (e.code === 'KeyG') this.onAction('ping');
       if (e.code === 'KeyZ') this.onAction('quick_ping', 'За мной!');
       if (e.code === 'KeyX') this.onAction('quick_ping', 'Нужна помощь!');
-      if (e.code === 'KeyC') this.onAction('quick_ping', 'Опасность / Босс!');
+      if (e.code === 'KeyT') this.onAction('quick_ping', 'Опасность / Босс!');
       if (e.code === 'KeyB') this.onAction('toggle_forge');
       if (e.code === 'Digit1') this.onAction('throw', 1);
       if (e.code === 'Digit2') this.onAction('throw', 2);

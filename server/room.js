@@ -735,7 +735,12 @@ export class GameRoom {
     if (pr.kind === 'brazier') {
       this.broadcastEvent({ kind: 'brazier_drop', id: pr.id, x: res.x, y: res.y, z: res.z });
       for (const zmb of [...this.zombies.values()]) {
-        if (dist2D(res.x, res.z, zmb.x, zmb.z) <= 3.8) {
+        const bd = dist2D(res.x, res.z, zmb.x, zmb.z);
+        if (bd <= 3.8) {
+          if (bd > 0.5) {
+            const los = this.physics.raycastStatic({ x: res.x, y: 1.0, z: res.z }, { x: (zmb.x - res.x) / bd, y: 0, z: (zmb.z - res.z) / bd }, bd - 0.3);
+            if (los && los.meta.type === 'wall') continue;
+          }
           zmb.burning = Math.max(zmb.burning, 5.0);
           this._damageZombie(zmb, 95, opts.playerId || null, null, false);
         }
@@ -830,6 +835,10 @@ export class GameRoom {
     for (const zmb of [...this.zombies.values()]) {
       const d = dist2D(x, z, zmb.x, zmb.z);
       if (d <= cfg.radius) {
+        if (d > 0.5) {
+          const los = this.physics.raycastStatic({ x, y: 1.0, z }, { x: (zmb.x - x) / d, y: 0, z: (zmb.z - z) / d }, d - 0.3);
+          if (los && los.meta.type === 'wall') continue;
+        }
         const falloff = 1 - (d / cfg.radius) * 0.55;
         const dx = (zmb.x - x) / (d || 1), dz = (zmb.z - z) / (d || 1);
         zmb.burning = Math.max(zmb.burning, 4.0);
@@ -1250,14 +1259,27 @@ export class GameRoom {
           p._lastRoom = room.id;
           if (!room._entered) {
             room._entered = true;
+            // WHY: Запираем сразу только выходную дверь, чтобы отставшие союзники успели зайти внутрь убежища
             for (const d of this.physics.doors.values()) {
-              if (d._safeRoomDoor && d.roomId === room.id) {
+              if (d._safeRoomDoor && d.roomId === room.id && d.isSafeExit) {
                 this.physics.setDoorLocked(d.id, true, false);
               }
             }
             this.broadcastEvent({ kind: 'safe_room_enter', roomId: room.id });
             if (typeof room.checkpointIndex === 'number') {
               this._activateCheckpoint(room.checkpointIndex);
+            }
+          }
+          // Когда все живые игроки собрались в safe room — закрываем и входную дверь за их спиной
+          if (!room._entrySealed) {
+            const humans = [...this.players.values()].filter((pl) => pl.state === 'alive' && !pl.isBot);
+            if (humans.length > 0 && humans.every((pl) => pl.roomId === room.id)) {
+              room._entrySealed = true;
+              for (const d of this.physics.doors.values()) {
+                if (d._safeRoomDoor && d.roomId === room.id && !d.isSafeExit) {
+                  this.physics.setDoorLocked(d.id, true, false);
+                }
+              }
             }
           }
         } else if (p._lastRoom !== room.id) {

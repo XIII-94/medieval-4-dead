@@ -7,6 +7,7 @@ export class NetClient {
     this.handlers = handlers;
     this.socket = io();
     this.selfId = null;
+    this.map = null;
     this.pingMs = 0;
     this.snapshots = [];
     this.inputSeq = 0;
@@ -18,8 +19,14 @@ export class NetClient {
     this.socket.on(MSG.ROOM_STATE, (d) => handlers.onRoomState(d));
     this.socket.on(MSG.GAME_INIT, (d) => {
       this.selfId = d.selfId;
+      this.map = d.map || null;
       this.snapshots = [];
       this.pendingInputs = [];
+      if (d.map?.playerSpawns?.[0]) {
+        const sp = d.map.playerSpawns[0];
+        this.localPos = { x: sp.x, y: CONFIG.PHYSICS.PLAYER_HALF_HEIGHT + CONFIG.PHYSICS.PLAYER_RADIUS, z: sp.z };
+        this.localVel = { x: 0, y: 0, z: 0 };
+      }
       handlers.onGameInit(d);
     });
     this.socket.on(MSG.SNAPSHOT, (snap) => {
@@ -141,6 +148,26 @@ export class NetClient {
     pos.x += vel.x * dt;
     pos.y += vel.y * dt;
     pos.z += vel.z * dt;
+    // WHY: Клиентская коллизия со стенами карты не даёт камере и предикции проходить сквозь стены до ответа сервера
+    if (this.map?.walls) {
+      const r = P.PLAYER_RADIUS;
+      for (let i = 0; i < this.map.walls.length; i++) {
+        const w = this.map.walls[i];
+        const hx = w.sx * 0.5 + r, hz = w.sz * 0.5 + r;
+        const dx = pos.x - w.x, dz = pos.z - w.z;
+        if (Math.abs(dx) < hx && Math.abs(dz) < hz) {
+          const penX = hx - Math.abs(dx);
+          const penZ = hz - Math.abs(dz);
+          if (penX < penZ) {
+            pos.x = w.x + (dx >= 0 ? hx : -hx);
+            vel.x = 0;
+          } else {
+            pos.z = w.z + (dz >= 0 ? hz : -hz);
+            vel.z = 0;
+          }
+        }
+      }
+    }
     if (pos.y <= minY) {
       pos.y = minY;
       if (vel.y < 0) vel.y = 0;

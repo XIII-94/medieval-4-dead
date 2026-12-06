@@ -260,15 +260,17 @@ export function generateMapL4D(seed) {
     z: bridgeRoom.centerZ,
     w: bridgeRoom.bounds.w,
     h: bridgeRoom.bounds.h,
+    c1: bridgeRoom.c1, c2: bridgeRoom.c2, r1: bridgeRoom.r1, r2: bridgeRoom.r2,
     bounds: bridgeRoom.bounds
   };
+  // WHY: При mirrorX игрок приходит на мост с запада (x1), а не с востока (x2) — рычаг всегда на стороне входа
   map.interactives.push({
     id: nextId('drawbridge'),
     kind: 'drawbridge',
     x: bridgeRoom.centerX,
     y: 0.2,
     z: bridgeRoom.centerZ,
-    leverX: bridgeRoom.bounds.x2 - 1.2,
+    leverX: mirrorX ? (bridgeRoom.bounds.x1 + 1.2) : (bridgeRoom.bounds.x2 - 1.2),
     leverY: 1.1,
     leverZ: bridgeRoom.bounds.z1 + 1.0,
     sx: 4.5,
@@ -279,12 +281,12 @@ export function generateMapL4D(seed) {
     segment: 2
   });
 
-  // --- Evac zone и горн в последней комнате ---
-  map.evacZone = { x: evacRoom.centerX + 2.0, y: 0.5, z: evacRoom.centerZ, radius: 6.5 };
+  // --- Evac zone и горн в последней комнате (зеркалируются вместе с входом из port_yard) ---
+  map.evacZone = { x: mirrorX ? (evacRoom.centerX - 2.0) : (evacRoom.centerX + 2.0), y: 0.5, z: evacRoom.centerZ, radius: 6.5 };
   map.interactives.push({
     id: nextId('horn'),
     kind: 'evac_horn',
-    x: evacRoom.bounds.x1 + 3.0,
+    x: mirrorX ? (evacRoom.bounds.x2 - 3.0) : (evacRoom.bounds.x1 + 3.0),
     y: 1.2,
     z: evacRoom.centerZ,
     state: 'idle',
@@ -314,7 +316,7 @@ export function generateMapL4D(seed) {
         const runLen = c - runStart;
         const wx = ORIGIN_X + (runStart + runLen * 0.5) * CELL_SIZE;
         const wz = ORIGIN_Z + (r + 0.5) * CELL_SIZE;
-        const isBridgeEdge = r >= 9 && r <= 13 && runStart >= 13 && c <= 22;
+        const isBridgeEdge = r >= (bridgeRoom.r1 - 1) && r <= (bridgeRoom.r2 + 1) && runStart >= (bridgeRoom.c1 - 1) && c <= (bridgeRoom.c2 + 2);
         const h = isBridgeEdge ? 1.4 : WALL_H;
         const mat = r < 8 ? 'stone' : r < 18 ? 'wood' : 'stone';
         map.walls.push({

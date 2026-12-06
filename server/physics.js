@@ -163,8 +163,9 @@ export class PhysicsWorld {
       }
     }
 
-    if (!usedController) {
-      // Надёжный AABB-фолбэк по стенам карты, если CharacterController отключён
+    // WHY: Жёсткий AABB-кламп по всем стенам карты выполняется всегда (поверх CharacterController),
+    // чтобы игрок гарантированно не мог пройти сквозь стены даже на стыках или при сбое WASM-контроллера
+    {
       const r = CONFIG.PHYSICS.PLAYER_RADIUS;
       for (const w of this.mapData.walls) {
         const hx = w.sx * 0.5 + r, hz = w.sz * 0.5 + r;
