@@ -147,6 +147,7 @@ export class GameRoom {
       this.map = this.gameMode === 'arena' ? generateArenaMap(this.seed) : generateMap(this.seed);
       this.arenaWave = 1;
       this.arenaWaveCooldown = 2.0;
+      this._barricadeTriggered = false;
     }
     if (this.physics) this.physics.dispose();
     this.physics = new PhysicsWorld(this.map);
@@ -328,6 +329,7 @@ export class GameRoom {
         const res = this.physics.damageProp(pr.id, w.damage, { x: fwdX * 14, y: 3, z: fwdZ * 14 });
         if (res) {
           this.broadcastEvent({ kind: 'break', target: 'prop', ...res });
+          if (pr.kind === 'barricade') this._onBarricadeDamaged(pr, res, p.id);
           if (res.broken) {
             this.physics.impulsePropsInRadius(res.x, res.z, 3.0, 40, pr.id);
             this.broadcastEvent({ kind: 'prop_break', id: pr.id, propKind: res.kind, x: res.x, y: res.y, z: res.z });
@@ -830,6 +832,7 @@ export class GameRoom {
     const isPowder = pr.kind === 'powder_barrel';
     this.physics.impulsePropsInRadius(res.x, res.z, isPowder ? 4.0 : 2.5, isPowder ? 200 : 60, pr.id);
     this.broadcastEvent({ kind: 'prop_break', id: pr.id, propKind: pr.kind, x: res.x, y: res.y + 0.3, z: res.z });
+    if (pr.kind === 'barricade') this._onBarricadeDamaged(pr, res, opts.playerId || null);
     if (isPowder) this._detonateBarrel(res.x, res.y, res.z, opts.playerId || null);
     return true;
   }
@@ -923,8 +926,45 @@ export class GameRoom {
         this._damageZombie(zmb, Math.round(cfg.damage * falloff), attackerId, { x: dx * 12, z: dz * 12 }, false);
       }
     }
+    // WHY: Взрыв пороховой бочки разносит деревянную Crescendo-баррикаду и соседние разрушаемые пропы
+    for (const pr of this.physics.props.values()) {
+      if (!pr.alive || !pr.body) continue;
+      const pPos = pr.body.translation();
+      const d = dist2D(x, z, pPos.x, pPos.z);
+      if (d <= cfg.radius + 1.0) {
+        const dmg = pr.kind === 'barricade' ? 460 : Math.round(cfg.damage * (1 - (d / (cfg.radius + 1.0)) * 0.5));
+        const res = this.physics.damageProp(pr.id, dmg, { x: 0, y: 4, z: 0 });
+        if (res) {
+          if (pr.kind === 'barricade') this._onBarricadeDamaged(pr, res, attackerId);
+          if (res.broken) {
+            this.broadcastEvent({ kind: 'prop_break', id: pr.id, propKind: res.kind, x: res.x, y: res.y, z: res.z });
+          }
+        }
+      }
+    }
     const fid = `fire_${this.nextEntityId++}`;
     this.fires.set(fid, { id: fid, x, y: 0.08, z, r: 3.4, burning: true, ttl: 6.5 });
+  }
+
+  // WHY: Crescendo Event у моста — первый удар/взрыв по баррикаде запускает короткую орду, разрушение открывает путь
+  _onBarricadeDamaged(pr, res, attackerId) {
+    if (!this._barricadeTriggered) {
+      this._barricadeTriggered = true;
+      this.broadcastEvent({ kind: 'banner', text: '⚠️ БАРРИКАДА У МОСТА! Взорвите бочкой или рубите — идёт орда!' });
+      this.broadcastEvent({ kind: 'sound', sound: 'horn', x: res.x, y: res.y, z: res.z });
+      const types = ['peasant', 'peasant', 'pitchfork', 'pitchfork', 'knight', 'archer', 'peasant'];
+      for (let i = 0; i < types.length; i++) {
+        const ang = (i / types.length) * Math.PI * 2;
+        const rad = 7.5 + (i % 3) * 2.2;
+        const sx = res.x + Math.cos(ang) * rad;
+        const sz = res.z + Math.sin(ang) * rad;
+        this.spawnZombie(types[i], sx, 1.0, sz);
+      }
+    }
+    if (res.broken) {
+      this.broadcastEvent({ kind: 'banner', text: '💥 Баррикада прорвана! Путь к мосту открыт!' });
+      this.broadcastEvent({ kind: 'sound', sound: 'break', x: res.x, y: res.y, z: res.z });
+    }
   }
 
   spawnZombie(type, x, y, z) {
@@ -2138,11 +2178,13 @@ export class GameRoom {
         }
         const pos = pr.body.translation();
         const rot = pr.body.rotation();
-        return {
+        const out = {
           id: pr.id, kind: pr.kind, alive: true,
           x: +pos.x.toFixed(2), y: +pos.y.toFixed(2), z: +pos.z.toFixed(2),
           qx: +rot.x.toFixed(2), qy: +rot.y.toFixed(2), qz: +rot.z.toFixed(2), qw: +rot.w.toFixed(2)
         };
+        if (pr.kind === 'barricade') { out.hp = Math.ceil(pr.hp); out.maxHp = pr.maxHp || 420; }
+        return out;
       }),
       projectiles: [...this.projectiles.values()].map((pr) => ({
         id: pr.id, kind: pr.kind,

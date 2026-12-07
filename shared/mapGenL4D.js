@@ -281,6 +281,40 @@ export function generateMapL4D(seed) {
     segment: 2
   });
 
+  // WHY: Crescendo Event — укреплённая деревянная баррикада на подходе к мосту + 2 пороховые бочки рядом
+  const barX = mirrorX ? (bridgeRoom.bounds.x1 - 0.55) : (bridgeRoom.bounds.x2 + 0.55);
+  const barrelApproachX = mirrorX ? (barX - 3.8) : (barX + 3.8);
+  map.props.push({
+    id: nextId('prop'),
+    kind: 'barricade',
+    x: barX,
+    y: 1.45,
+    z: bridgeRoom.centerZ,
+    sx: 0.9,
+    sy: 2.9,
+    sz: bridgeRoom.bounds.h - 0.25,
+    hp: 420,
+    maxHp: 420,
+    mass: 0,
+    segment: 2
+  });
+  for (const bzOff of [-1.4, 1.4]) {
+    map.props.push({
+      id: nextId('prop'),
+      kind: 'powder_barrel',
+      x: barrelApproachX,
+      y: 0.55,
+      z: bridgeRoom.centerZ + bzOff,
+      sx: 0.85,
+      sy: 1.05,
+      sz: 0.85,
+      hp: 25,
+      maxHp: 25,
+      mass: 20,
+      segment: 2
+    });
+  }
+
   // --- Evac zone и горн в последней комнате (зеркалируются вместе с входом из port_yard) ---
   map.evacZone = { x: mirrorX ? (evacRoom.centerX - 2.0) : (evacRoom.centerX + 2.0), y: 0.5, z: evacRoom.centerZ, radius: 6.5 };
   map.interactives.push({

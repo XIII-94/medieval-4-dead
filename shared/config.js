@@ -213,7 +213,9 @@ export const CONFIG = {
     medkit: { hp: 0, mass: 0 },
     weapon_cache: { hp: 0, mass: 0 },
     gold: { hp: 0, mass: 0 },
-    brazier: { hp: 15, mass: 0 }
+    brazier: { hp: 15, mass: 0 },
+    // WHY: Crescendo-баррикада на подходе к мосту (рубится ~8-10 ударами или сносится 1 пороховой бочкой)
+    barricade: { hp: 420, mass: 0 }
   },
   GRAPHICS: {
     MAX_DPR: 2,

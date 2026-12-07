@@ -9,6 +9,7 @@ export class NetClient {
     this.selfId = null;
     this.map = null;
     this._liveDoors = new Map();
+    this._liveBarricades = new Map();
     this._drawbridgeOpen = false;
     this.pingMs = 0;
     this.snapshots = [];
@@ -184,6 +185,20 @@ export class NetClient {
           }
         }
       }
+      if (this.map.props) {
+        for (let i = 0; i < this.map.props.length; i++) {
+          const p = this.map.props[i];
+          if (p.kind !== 'barricade') continue;
+          const live = this._liveBarricades.get(p.id);
+          if (live && !live.alive) continue;
+          const hx = p.sx * 0.5 + r, hz = p.sz * 0.5 + r;
+          const dx = pos.x - p.x, dz = pos.z - p.z;
+          if (Math.abs(dx) < hx && Math.abs(dz) < hz) {
+            if (hx - Math.abs(dx) < hz - Math.abs(dz)) { pos.x = p.x + (dx >= 0 ? hx : -hx); vel.x = 0; }
+            else { pos.z = p.z + (dz >= 0 ? hz : -hz); vel.z = 0; }
+          }
+        }
+      }
       if (!this._drawbridgeOpen && this.map.interactives) {
         const db = this.map.interactives.find((it) => it.kind === 'drawbridge');
         if (db) {
@@ -211,6 +226,11 @@ export class NetClient {
   _reconcileLocal(snap) {
     if (snap.doors) {
       for (const d of snap.doors) this._liveDoors.set(d.id, d);
+    }
+    if (snap.props) {
+      for (const pr of snap.props) {
+        if (pr.kind === 'barricade' || this._liveBarricades.has(pr.id)) this._liveBarricades.set(pr.id, pr);
+      }
     }
     const db = snap.interactives?.find((i) => i.kind === 'drawbridge');
     if (db) this._drawbridgeOpen = db.state === 'lowered';

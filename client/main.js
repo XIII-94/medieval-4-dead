@@ -261,6 +261,10 @@ class GameClient {
     this.torchFlames = [];
     this.lootBobMeshes = [];
     this._dmgDirT = 0;
+    this._lastCrosshairHint = '';
+    this._liveSnapProps = new Map();
+    this._liveSnapDoors = new Map();
+    this._liveSnapInter = new Map();
     this.colliderMeshes = []; // WHY: Отдельный массив стен/пола ускоряет raycast камеры в 3–5 раз
     this.decorMeshes = [];
     this.torchFlames = [];
@@ -998,6 +1002,32 @@ class GameClient {
         g.add(box, c1, c2);
         mesh = g;
         this.lootBobMeshes.push({ mesh: g, baseY: p.y, phase: Math.random() * Math.PI * 2, spin: false });
+      } else if (p.kind === 'barricade') {
+        // WHY: Укреплённая деревянная баррикада с перекрестием брёвен, кольями сверху и железными болтами
+        const g = new THREE.Group();
+        const plankCount = 4;
+        for (let bi = 0; bi < plankCount; bi++) {
+          const pl = new THREE.Mesh(new THREE.BoxGeometry(p.sx * 0.42, 0.44, p.sz), this.mats.wood);
+          pl.position.set(0, -p.sy * 0.36 + bi * 0.68, 0);
+          pl.castShadow = true;
+          pl.receiveShadow = true;
+          g.add(pl);
+        }
+        const diagLen = Math.hypot(p.sy * 0.86, p.sz * 0.86);
+        for (const sgn of [-1, 1]) {
+          const brace = new THREE.Mesh(new THREE.BoxGeometry(p.sx * 0.56, 0.24, diagLen), this.mats.wood);
+          brace.rotation.x = sgn * Math.atan2(p.sy * 0.86, p.sz * 0.86);
+          g.add(brace);
+        }
+        for (let si = -2; si <= 2; si++) {
+          const stake = new THREE.Mesh(new THREE.ConeGeometry(0.14, 0.72, 5), this.mats.wood);
+          stake.position.set(0, p.sy * 0.52, si * (p.sz * 0.2));
+          g.add(stake);
+          const bolt = new THREE.Mesh(new THREE.BoxGeometry(p.sx * 0.65, 0.12, 0.12), this.mats.metal);
+          bolt.position.set(0, 0, si * (p.sz * 0.2));
+          g.add(bolt);
+        }
+        mesh = g;
       } else if (p.kind === 'gold') {
         const g = new THREE.Mesh(new THREE.DodecahedronGeometry(0.28, 0), goldMat);
         mesh = g;
@@ -1563,6 +1593,9 @@ class GameClient {
   _onSnapshot(snap) {
     if (!this._engineReady || !this.input) return;
     this.lastSnap = snap;
+    if (snap.props) { for (const pr of snap.props) this._liveSnapProps.set(pr.id, pr); }
+    if (snap.doors) { for (const d of snap.doors) this._liveSnapDoors.set(d.id, d); }
+    if (snap.interactives) { for (const it of snap.interactives) this._liveSnapInter.set(it.id, it); }
     const me = snap.players.find((p) => p.id === this.net.selfId);
     if (me) {
       this.myRangedWeapon = me.ranged;
@@ -2846,6 +2879,7 @@ class GameClient {
     this.bloodPool.update(visDt);
     this.particles.update(visDt, this.camera.quaternion);
 
+    this._updateCrosshairHint();
     this.damageFlash = Math.max(0, this.damageFlash - rawDt * 2.0);
     if (this._dmgDirT > 0) {
       this._dmgDirT = Math.max(0, this._dmgDirT - rawDt);
