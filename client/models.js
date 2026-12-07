@@ -171,6 +171,54 @@ const SHARED_MATS = {
   })
 };
 
+// WHY: Подключаем загруженные Poly Haven PBR и улучшенные fBm-текстуры к общим материалам персонажей, врагов и оружия
+export function syncSharedMaterialsWithPBR(mats) {
+  if (!mats) return;
+  const apply = (dst, src, keepTint = false, normalScale = 0.8) => {
+    if (!dst || !src) return;
+    if (!keepTint && src.map) dst.map = src.map;
+    if (src.normalMap) {
+      dst.normalMap = src.normalMap;
+      dst.userData._pbrNormalMap = src.normalMap;
+      if (dst.normalScale) dst.normalScale.set(normalScale, normalScale);
+    }
+    if (src.roughnessMap) dst.roughnessMap = src.roughnessMap;
+    if (src.aoMap) {
+      dst.aoMap = src.aoMap;
+      dst.aoMapIntensity = 0.5;
+    }
+    dst.userData._pbrManaged = true;
+    dst.needsUpdate = true;
+  };
+  apply(SHARED_MATS.wood, mats.wood, false, 0.82);
+  apply(SHARED_MATS.steel, mats.metal, false, 0.7);
+  apply(SHARED_MATS.darkSteel, mats.metal, true, 0.8);
+  apply(SHARED_MATS.gold, mats.metal, true, 0.55);
+  apply(SHARED_MATS.leather, mats.leather, false, 0.78);
+  apply(SHARED_MATS.boot, mats.leather, true, 0.7);
+  apply(SHARED_MATS.ragCloth, mats.cloth, false, 0.82);
+  apply(SHARED_MATS.crimson, mats.cloth, true, 0.75);
+  apply(SHARED_MATS.hoodDark, mats.executioner_cloth || mats.cloth, true, 0.82);
+  apply(SHARED_MATS.knightArmor, mats.knight_armor || mats.metal, false, 0.85);
+}
+
+// WHY: Синхронное переключение normalMap у моделей персонажей при смене пресета качества (LOW/MEDIUM vs HIGH/ULTRA)
+export function setSharedMaterialsNormalQuality(useNormals) {
+  for (const mat of Object.values(SHARED_MATS)) {
+    if (!mat || !mat.isMeshStandardMaterial || !mat.userData?._pbrManaged) continue;
+    const activeNormal = mat.userData._pbrNormalMap || null;
+    const nextNormal = useNormals ? activeNormal : null;
+    if (mat.normalMap !== nextNormal) {
+      mat.normalMap = nextNormal;
+      mat.needsUpdate = true;
+    }
+    if (mat.normalScale) {
+      const s = useNormals ? 0.8 : 0.0;
+      mat.normalScale.set(s, s);
+    }
+  }
+}
+
 // WHY: Переиспользуемые временные векторы исключают аллокации (new THREE.Vector3) в горячем цикле animateCharacter
 const _tmpV1 = new THREE.Vector3();
 const _tmpV2 = new THREE.Vector3();
@@ -1762,7 +1810,7 @@ export function createFirstPersonRig() {
     rightHand, leftHand, weaponHolder, weaponMountR: weaponHolder, weaponMountL: leftHand,
     bowGroup, bowString, nockedArrow, rangedHolder, swingTrail,
     currentWeapon: 'sword', currentRanged: 'bow',
-    swingPhase: 0, swingActive: false, recoil: 0, swayT: 0, blockW: 0
+    swingPhase: 0, swingActive: false, recoil: 0, swayT: 0, blockW: 0, blockRecoil: 0
   };
   return rig;
 }
@@ -1800,6 +1848,7 @@ export function updateFirstPersonRig(fpRig, opts, dt) {
     if (u.swingPhase >= 1) { u.swingPhase = 0; u.swingActive = false; }
   }
   u.recoil = Math.max(0, u.recoil - dt * 5.5);
+  u.blockRecoil = Math.max(0, (u.blockRecoil || 0) - dt * 5.5);
   u.blockW += ((opts.blocking ? 1 : 0) - u.blockW) * (1 - Math.exp(-14 * dt));
 
   u.swayT += dt * (opts.moving ? 9.5 : 1.8);
@@ -1900,12 +1949,18 @@ export function updateFirstPersonRig(fpRig, opts, dt) {
     }
     u.rightHand.rotation.set(-sw.pitch * 0.72 + (opts.recoilRotX || 0), -sw.yaw * 0.65, -sw.yaw * 0.45);
 
+    // WHY: Чёткий подъём щита к центру экрана при блоке + физическая отдача (blockRecoil) при отражении удара
+    const br = u.blockRecoil || 0;
     u.leftHand.position.set(
-      -0.46 + u.blockW * 0.26 + swayX * 0.4,
-      -0.38 + u.blockW * 0.2 - swayY * 0.4,
-      -0.55 - u.blockW * 0.08 + u.recoil * 0.06
+      -0.44 + u.blockW * 0.28 + swayX * 0.35 - br * 0.04,
+      -0.46 + u.blockW * 0.28 - swayY * 0.35 - br * 0.03,
+      -0.58 + u.blockW * 0.12 + br * 0.11 + u.recoil * 0.04
     );
-    u.leftHand.rotation.y = u.blockW * 0.38;
+    u.leftHand.rotation.set(
+      0.08 + u.blockW * 0.06 - br * 0.22,
+      0.34 + u.blockW * 0.32,
+      -0.06 - u.blockW * 0.1 + br * 0.14
+    );
   }
 }
 

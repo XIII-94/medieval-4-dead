@@ -27,7 +27,9 @@ import {
   ZombieCorpseManager,
   createDoorMesh,
   createShipMesh,
-  BloodDecalPool
+  BloodDecalPool,
+  syncSharedMaterialsWithPBR,
+  setSharedMaterialsNormalQuality
 } from './models.js';
 import { ParticleSystem } from './particles.js';
 import { NetClient } from './net.js';
@@ -256,8 +258,13 @@ class GameClient {
     this.projMeshes = new Map();
     this.fireMeshes = new Map();
     this.torchLights = [];
+    this.torchFlames = [];
+    this.lootBobMeshes = [];
+    this._dmgDirT = 0;
     this.colliderMeshes = []; // WHY: Отдельный массив стен/пола ускоряет raycast камеры в 3–5 раз
     this.decorMeshes = [];
+    this.torchFlames = [];
+    this.lootBobMeshes = [];
     this.drawbridgeMesh = null;
     this.safeGateMeshes = new Map();
     this.activePings = [];
@@ -325,9 +332,11 @@ class GameClient {
         }
         // WHY: Крыши делят каменный набор со стенами, чтобы не выпадать из стиля при подгрузке CDN
         this.pbrLoader.applyToMaterial(this.mats.roof, 'stone', { normalScale: 0.8 });
+        syncSharedMaterialsWithPBR(this.mats);
         console.info(`[PBR] CDN загружено: ${res.loaded}/${res.total}` + (res.failed.length ? ` (fallback: ${res.failed.join(', ')})` : ''));
       } catch (pbrErr) {
         console.warn('[PBR] Ошибка загрузки CDN — используются процедурные текстуры:', pbrErr);
+        syncSharedMaterialsWithPBR(this.mats);
       } finally {
         if (preloadEl) preloadEl.classList.add('hidden');
       }
@@ -962,8 +971,11 @@ class GameClient {
     }
 
     const powderMat = new THREE.MeshStandardMaterial({ color: 0xa81c1c, roughness: 0.55, metalness: 0.2 });
-    const medkitMat = new THREE.MeshStandardMaterial({ color: 0x2e9e4c, emissive: 0x0f3b1a, roughness: 0.45 });
-    const goldMat = new THREE.MeshStandardMaterial({ color: 0xffcf4d, emissive: 0x4a3300, metalness: 0.8, roughness: 0.25 });
+    const medkitMat = new THREE.MeshStandardMaterial({ color: 0x2ca850, emissive: 0x165a28, emissiveIntensity: 0.75, roughness: 0.4 });
+    const medCrossMat = new THREE.MeshBasicMaterial({ color: 0xf0fff4 });
+    const goldMat = new THREE.MeshStandardMaterial({ color: 0xffd24d, emissive: 0x7a5000, emissiveIntensity: 0.75, metalness: 0.85, roughness: 0.22 });
+    const flameOuterMat = new THREE.MeshBasicMaterial({ color: 0xff6e1a, transparent: true, opacity: 0.88 });
+    const flameInnerMat = new THREE.MeshBasicMaterial({ color: 0xffe680 });
 
     for (const p of map.props) {
       let mesh;
@@ -977,15 +989,39 @@ class GameClient {
         g.add(bowl, coals, chain);
         mesh = g;
       } else if (p.kind === 'medkit') {
-        mesh = new THREE.Mesh(new THREE.BoxGeometry(0.55, 0.36, 0.45), medkitMat);
+        // WHY: Аптечка со светлым крестом сверху хорошо читается в тёмных комнатах
+        const g = new THREE.Group();
+        const box = new THREE.Mesh(new THREE.BoxGeometry(0.55, 0.34, 0.44), medkitMat);
+        const c1 = new THREE.Mesh(new THREE.BoxGeometry(0.24, 0.02, 0.08), medCrossMat);
+        const c2 = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.02, 0.24), medCrossMat);
+        c1.position.y = c2.position.y = 0.175;
+        g.add(box, c1, c2);
+        mesh = g;
+        this.lootBobMeshes.push({ mesh: g, baseY: p.y, phase: Math.random() * Math.PI * 2, spin: false });
       } else if (p.kind === 'gold') {
-        mesh = new THREE.Mesh(new THREE.DodecahedronGeometry(0.28, 0), goldMat);
+        const g = new THREE.Mesh(new THREE.DodecahedronGeometry(0.28, 0), goldMat);
+        mesh = g;
+        this.lootBobMeshes.push({ mesh: g, baseY: p.y + 0.08, phase: Math.random() * Math.PI * 2, spin: true });
       } else {
         const isBarrel = p.kind === 'barrel' || p.kind === 'powder_barrel';
-        const geo = isBarrel
-          ? new THREE.CylinderGeometry(p.sx * 0.45, p.sx * 0.48, p.sy, 10)
-          : new THREE.BoxGeometry(p.sx, p.sy, p.sz);
-        mesh = new THREE.Mesh(geo, p.kind === 'powder_barrel' ? powderMat : isBarrel ? this.mats.barrel : this.mats.wood);
+        if (isBarrel) {
+          mesh = new THREE.Mesh(
+            new THREE.CylinderGeometry(p.sx * 0.45, p.sx * 0.48, p.sy, 10),
+            p.kind === 'powder_barrel' ? powderMat : this.mats.barrel
+          );
+        } else {
+          // WHY: Деревянный ящик с железными обручами-стяжками вместо однотонного куба
+          const g = new THREE.Group();
+          const box = new THREE.Mesh(new THREE.BoxGeometry(p.sx, p.sy, p.sz), this.mats.wood);
+          box.castShadow = true;
+          box.receiveShadow = true;
+          const bandTop = new THREE.Mesh(new THREE.BoxGeometry(p.sx + 0.03, 0.07, p.sz + 0.03), this.mats.metal);
+          bandTop.position.y = p.sy * 0.34;
+          const bandBot = new THREE.Mesh(new THREE.BoxGeometry(p.sx + 0.03, 0.07, p.sz + 0.03), this.mats.metal);
+          bandBot.position.y = -p.sy * 0.34;
+          g.add(box, bandTop, bandBot);
+          mesh = g;
+        }
       }
       mesh.position.set(p.x, p.y, p.z);
       mesh.castShadow = true;
@@ -994,21 +1030,43 @@ class GameClient {
       this.propMeshes.set(p.id, mesh);
     }
 
+    // WHY: Детализированные средневековые факелы (кованый кронштейн + чаша + 2-слойное живое пламя) вместо ромбов
     for (const t of map.torches) {
-      const stick = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.075, 1.1, 6), this.mats.wood);
-      stick.position.set(t.x, t.y - 0.5, t.z);
-      const flame = new THREE.Mesh(new THREE.OctahedronGeometry(0.22), this.mats.fire);
-      flame.position.set(t.x, t.y + 0.14, t.z);
-      this.scene.add(stick, flame);
-      this.decorMeshes.push(stick, flame);
+      const tg = new THREE.Group();
+      tg.position.set(t.x, t.y, t.z);
+      const stick = new THREE.Mesh(new THREE.CylinderGeometry(0.045, 0.065, 0.95, 6), this.mats.wood);
+      stick.position.y = -0.45;
+      const cup = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.06, 0.14, 7), this.mats.metal);
+      cup.position.y = 0.02;
+      const bracket = new THREE.Mesh(new THREE.TorusGeometry(0.08, 0.018, 5, 10), this.mats.metal);
+      bracket.rotation.x = Math.PI / 2;
+      bracket.position.y = -0.35;
+      const flameOuter = new THREE.Mesh(new THREE.ConeGeometry(0.11, 0.34, 6), flameOuterMat);
+      flameOuter.position.y = 0.22;
+      const flameInner = new THREE.Mesh(new THREE.ConeGeometry(0.055, 0.2, 5), flameInnerMat);
+      flameInner.position.y = 0.18;
+      tg.add(stick, cup, bracket, flameOuter, flameInner);
+      this.scene.add(tg);
+      this.decorMeshes.push(tg);
+      this.torchFlames.push({ outer: flameOuter, inner: flameInner, phase: Math.random() * Math.PI * 2 });
     }
 
+    // WHY: Оружейный сундук с деревянным корпусом, железными стяжками и золотым замком
     for (const c of map.weaponCaches) {
-      const crate = new THREE.Mesh(new THREE.BoxGeometry(1.4, 0.8, 0.9), this.mats.metal);
-      crate.position.set(c.x, 0.4, c.z);
-      crate.castShadow = true;
-      this.scene.add(crate);
-      this.decorMeshes.push(crate);
+      const cg = new THREE.Group();
+      cg.position.set(c.x, 0.4, c.z);
+      const body = new THREE.Mesh(new THREE.BoxGeometry(1.4, 0.76, 0.88), this.mats.wood);
+      body.castShadow = true;
+      body.receiveShadow = true;
+      const strapL = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.8, 0.92), this.mats.metal);
+      strapL.position.x = -0.46;
+      const strapR = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.8, 0.92), this.mats.metal);
+      strapR.position.x = 0.46;
+      const lock = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.2, 0.06), goldMat);
+      lock.position.set(0, 0.06, 0.45);
+      cg.add(body, strapL, strapR, lock);
+      this.scene.add(cg);
+      this.decorMeshes.push(cg);
     }
 
     // Кузница (наковальня + угли) внутри каждой safe room
@@ -1681,20 +1739,35 @@ class GameClient {
           const perfect = this.input.blockAge < 0.35;
           // TODO(gemini): при необходимости расширить серверный обработчик parry_attempt поверх текущей проверки в _damagePlayer
           this.net.sendAction({ type: 'parry_attempt', perfect });
+          // WHY: Отдача щита, искры стали и звон блока дают тактильную обратную связь при отражении удара
+          if (this.fpRig?.userData) this.fpRig.userData.blockRecoil = 1.0;
+          this.audio.play3D('parry', this.net.localPos.x, this.net.localPos.y + 0.4, this.net.localPos.z);
+          this.particles.spark(ev.x, ev.y + 0.25, ev.z, { count: 14, color: 0xffdf7a, speed: 5.5, life: 0.28 });
+          this.damageFlash = Math.max(this.damageFlash, 0.28);
+        } else {
+          this.damageFlash = 1.0;
         }
-        this.damageFlash = 1.0;
         this.audio.duck(0.6, 0.7);
         this.feel.trigger('player_hit', { dirX: (Math.random() - 0.5) * 2, dirY: -0.6 });
-        // WHY: Вычитаем yaw камеры, чтобы стрелка указывала направление угрозы относительно экрана игрока, а не мировых осей
+        // WHY: Определяем направление к атакующему (если ev.x/z совпали с позицией игрока, берём ближайшего зомби)
         const dmgEl = document.getElementById('damage-direction');
         if (dmgEl) {
-          const dx = ev.x - this.net.localPos.x;
-          const dz = ev.z - this.net.localPos.z;
-          const relAngle = Math.atan2(dx, dz) - this.input.yaw;
+          let dx = (ev.attackerX ?? ev.x) - this.net.localPos.x;
+          let dz = (ev.attackerZ ?? ev.z) - this.net.localPos.z;
+          if (Math.hypot(dx, dz) < 0.25) {
+            let bestD2 = 64;
+            for (const zm of this.zombieMeshes.values()) {
+              const ddx = zm.position.x - this.net.localPos.x;
+              const ddz = zm.position.z - this.net.localPos.z;
+              const d2 = ddx * ddx + ddz * ddz;
+              if (d2 < bestD2) { bestD2 = d2; dx = ddx; dz = ddz; }
+            }
+          }
+          const relAngle = Math.atan2(dx, -dz) + this.input.yaw;
           dmgEl.style.setProperty('--dmg-angle', `${relAngle}rad`);
           dmgEl.classList.remove('hidden');
-          clearTimeout(this._dmgDirTimer);
-          this._dmgDirTimer = setTimeout(() => dmgEl.classList.add('hidden'), 400);
+          dmgEl.style.opacity = '1';
+          this._dmgDirT = 0.85;
         }
       } else if (!ev.isPlayer && distToMe < 4.5) {
         const isHeavy = this.myMeleeWeapon === 'axe' || this.myMeleeWeapon === 'mace';
@@ -2774,6 +2847,28 @@ class GameClient {
     this.particles.update(visDt, this.camera.quaternion);
 
     this.damageFlash = Math.max(0, this.damageFlash - rawDt * 2.0);
+    if (this._dmgDirT > 0) {
+      this._dmgDirT = Math.max(0, this._dmgDirT - rawDt);
+      const dmgEl = document.getElementById('damage-direction');
+      if (dmgEl) {
+        dmgEl.style.opacity = String(Math.min(1, this._dmgDirT / 0.45));
+        if (this._dmgDirT <= 0) dmgEl.classList.add('hidden');
+      }
+    }
+    // WHY: Живое мерцание языков пламени настенных факелов и мягкое покачивание лута без аллокаций
+    const animSec = now * 0.001;
+    for (let i = 0; i < this.torchFlames.length; i++) {
+      const tf = this.torchFlames[i];
+      const f = 0.86 + Math.sin(animSec * 11 + tf.phase) * 0.14 + Math.cos(animSec * 19 + tf.phase) * 0.08;
+      tf.outer.scale.set(0.92 + f * 0.12, f, 0.92 + f * 0.12);
+      tf.inner.scale.setScalar(0.85 + f * 0.2);
+    }
+    for (let i = 0; i < this.lootBobMeshes.length; i++) {
+      const lb = this.lootBobMeshes[i];
+      if (!lb.mesh.visible) continue;
+      lb.mesh.position.y = lb.baseY + Math.sin(animSec * 2.4 + lb.phase) * 0.05;
+      if (lb.spin) lb.mesh.rotation.y += rawDt * 1.4;
+    }
     // WHY: БЛОК 5.2: объединяем damageFlash и special_spawn пульс через Math.max, чтобы красный не моргал дважды
     const incomingPulse = this._specialIncomingT > 0
       ? Math.abs(Math.sin(now * 0.01)) * 0.3 * Math.max(0, this._specialIncomingT / 1.5)
