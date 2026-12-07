@@ -142,7 +142,7 @@ const MedievalPostShader = {
       // Виньетка + пульсация сердцебиения при уроне / низком HP
       float pulse = (sin(uTime * 6.5) * 0.5 + 0.5) * uLowHp;
       float vig = smoothstep(0.95, 0.24, dist);
-      col *= mix(0.84, 1.0, vig);
+      col *= mix(0.92, 1.0, vig);
       float bloodEdge = smoothstep(0.28, 0.82, dist) * clamp(uDamage * 0.65 + pulse * 0.42, 0.0, 0.85);
       col = mix(col, vec3(0.55, 0.03, 0.03), bloodEdge);
 
@@ -211,6 +211,7 @@ class GameClient {
     this.lowHpFactor = 0;
     this.feel = new GameFeelManager();
     this.damageNumbersEnabled = localStorage.getItem('m4d_dmg_nums') === '1';
+    this.brightness = Math.max(0.6, Math.min(2.0, Number(localStorage.getItem('m4d_brightness')) || 1.0));
     this.menuOrbitAngle = 0;
 
     this.qualityName = localStorage.getItem('m4d_quality') || 'HIGH';
@@ -298,10 +299,11 @@ class GameClient {
       this.renderer.setSize(window.innerWidth, window.innerHeight);
       this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
       this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-      this.renderer.toneMappingExposure = 1.62;
+      this.renderer.toneMappingExposure = 1.9 * this.brightness;
 
       this.scene = new THREE.Scene();
-      this.scene.fog = new THREE.FogExp2(0x16202e, 0.0135);
+      // WHY: Более прозрачный ночной туман — коридоры и враги хорошо видны на дистанции 25+ м
+      this.scene.fog = new THREE.FogExp2(0x243347, 0.0075);
 
       this.skybox = createNightSkybox();
       this.scene.add(this.skybox);
@@ -355,6 +357,17 @@ class GameClient {
       this.input = new InputManager(this.canvas, (type, slot) => this._onLocalAction(type, slot), (ev) => this._onBowEvent(ev));
       const sSync = document.getElementById('sens-slider');
       if (sSync) sSync.value = String(this.input.sensitivity);
+      const bSync = document.getElementById('brightness-slider');
+      const bpSync = document.getElementById('pause-brightness');
+      const applyBrightness = (val) => {
+        this.brightness = Math.max(0.6, Math.min(2.0, Number(val) || 1.0));
+        localStorage.setItem('m4d_brightness', String(this.brightness));
+        if (this.renderer) this.renderer.toneMappingExposure = 1.9 * this.brightness;
+        if (bSync) bSync.value = String(this.brightness);
+        if (bpSync) bpSync.value = String(this.brightness);
+      };
+      if (bSync) { bSync.value = String(this.brightness); bSync.oninput = (e) => applyBrightness(e.target.value); }
+      if (bpSync) { bpSync.value = String(this.brightness); bpSync.oninput = (e) => applyBrightness(e.target.value); }
       this.corpses = new ZombieCorpseManager(this.scene, this.particles);
       this.raycaster = new THREE.Raycaster();
 
@@ -362,11 +375,12 @@ class GameClient {
       this._initTrajectoryLine();
 
       // Освещение: полусферический + основной лунный свет + холодный rim light сзади для силуэта
-      // WHY: Усиленный ambient-свет компенсирует более тёмный альбедо фотореалистичных PBR-текстур
-      const hemi = new THREE.HemisphereLight(0xa8c6ea, 0x625344, 1.95);
-      this.scene.add(hemi);
+      // WHY: Ровный AmbientLight + усиленный HemisphereLight убирают «чёрные провалы» в закрытых комнатах с PBR
+      const amb = new THREE.AmbientLight(0x9cb4d4, 1.35);
+      const hemi = new THREE.HemisphereLight(0xc2dcf8, 0x8a7660, 2.4);
+      this.scene.add(amb, hemi);
 
-      this.moonLight = new THREE.DirectionalLight(0xb2d0f5, 2.0);
+      this.moonLight = new THREE.DirectionalLight(0xc4dcff, 2.6);
       this.moonLight.castShadow = true;
       // WHY: shadow.bias + normalBias устраняют shadow acne на low-poly гранях без отрыва теней (peter-panning)
       this.moonLight.shadow.bias = -0.0004;
@@ -380,9 +394,10 @@ class GameClient {
       this.moonLight.shadow.camera.bottom = -d;
       this.scene.add(this.moonLight, this.moonLight.target);
 
-      this.rimLight = new THREE.DirectionalLight(0x6d99cc, 0.72);
+      this.rimLight = new THREE.DirectionalLight(0x88b4e6, 1.15);
       // Личный фонарь/факел на поясе игрока, чтобы вблизи всегда читались враги, двери и оружие
-      this.playerLantern = new THREE.PointLight(0xffc482, 13.5, 24, 1.2);
+      // WHY: Пониженный decay=0.85 под физическую модель света Three.js r164 даёт широкий тёплый круг фонаря
+      this.playerLantern = new THREE.PointLight(0xffd29e, 32, 34, 0.85);
       this.camera.add(this.playerLantern);
       // WHY: Визуал удерживаемой бочки в 1-м лице (внизу экрана, с лёгким покачиванием при ходьбе)
       this.heldPropPreview = new THREE.Group();
@@ -401,7 +416,7 @@ class GameClient {
       this.scene.add(this.rimLight, this.rimLight.target);
 
       for (let i = 0; i < CONFIG.GRAPHICS.MAX_ACTIVE_TORCH_LIGHTS; i++) {
-        const l = new THREE.PointLight(0xff923d, 18, 14, 1.65);
+        const l = new THREE.PointLight(0xff9b48, 38, 22, 0.9);
         l.position.set(0, -100, 0);
         this.scene.add(l);
         this.torchLights.push(l);
@@ -413,7 +428,7 @@ class GameClient {
 
       try {
         this.ssaoPass = new SSAOPass(this.scene, this.camera, window.innerWidth, window.innerHeight);
-        this.ssaoPass.kernelRadius = 8;
+        this.ssaoPass.kernelRadius = 5;
         this.ssaoPass.minDistance = 0.004;
         this.ssaoPass.maxDistance = 0.1;
         this.composer.addPass(this.ssaoPass);
@@ -1122,7 +1137,7 @@ class GameClient {
     const ceilGeo = new THREE.BoxGeometry(1, 0.24, 1);
     const ceilMat = new THREE.MeshStandardMaterial({
       map: this.mats.wood.map || null,
-      color: 0x3a2a1a,
+      color: 0x6b533b,
       roughness: 0.92,
       metalness: 0.04
     });
@@ -2715,7 +2730,7 @@ class GameClient {
 
     if (this.map) {
       // WHY: Объединяем факелы с активными очагами огня и кислоты, чтобы динамический свет озарял стены комнат
-      const lightSources = this.map.torches.map((t) => ({ x: t.x, y: t.y + 0.3, z: t.z, color: 0xff8a32, baseInt: 12, isTorch: true, t }));
+      const lightSources = this.map.torches.map((t) => ({ x: t.x, y: t.y + 0.3, z: t.z, color: 0xff9b48, baseInt: 38, isTorch: true, t }));
       if (this.lastSnap?.fires) {
         for (const f of this.lastSnap.fires) {
           if (f.burning || f.acid) {
