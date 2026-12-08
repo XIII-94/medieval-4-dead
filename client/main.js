@@ -262,6 +262,7 @@ class GameClient {
     this.torchFlames = [];
     this.lootBobMeshes = [];
     this._dmgDirT = 0;
+    this._tmpMoonWorld = new THREE.Vector3();
     this._lastCrosshairHint = '';
     this._liveSnapProps = new Map();
     this._liveSnapDoors = new Map();
@@ -449,6 +450,9 @@ class GameClient {
         postPass: this.postPass,
         moonLight: this.moonLight,
         particles: this.particles
+      }, {
+        // WHY: Автоматически включаем/выключаем PBR normalMap при смене ступени качества (HIGH/ULTRA vs MEDIUM/LOW)
+        onLevelChange: (lvl) => this._syncNormalQuality(lvl < 4)
       });
       this._buildMenuPreviewBackdrop();
 
@@ -542,9 +546,12 @@ class GameClient {
       const house = new THREE.Mesh(new THREE.BoxGeometry(5, 4.5, 6), this.mats.wood);
       house.position.set(Math.cos(ang) * 14, 2.25, Math.sin(ang) * 14);
       house.rotation.y = -ang;
-      const fire = new THREE.Mesh(new THREE.OctahedronGeometry(0.28), this.mats.fire);
-      fire.position.set(Math.cos(ang) * 9, 1.5, Math.sin(ang) * 9);
-      this.menuGroup.add(house, fire);
+      const tx = Math.cos(ang) * 9, tz = Math.sin(ang) * 9;
+      const tStick = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.07, 1.2, 6), this.mats.wood);
+      tStick.position.set(tx, 0.9, tz);
+      const tFlame = new THREE.Mesh(new THREE.ConeGeometry(0.14, 0.42, 6), this.mats.fire);
+      tFlame.position.set(tx, 1.65, tz);
+      this.menuGroup.add(house, tStick, tFlame);
     }
     this.torchLights[0].position.set(0, 2.5, 0);
     this.torchLights[0].intensity = 18;
@@ -1784,9 +1791,7 @@ class GameClient {
       const distToMe = Math.hypot(ev.x - this.net.localPos.x, ev.z - this.net.localPos.z);
       if (ev.isPlayer && ev.targetId === this.net.selfId) {
         if (ev.blocked) {
-          const perfect = this.input.blockAge < 0.35;
-          // TODO(gemini): при необходимости расширить серверный обработчик parry_attempt поверх текущей проверки в _damagePlayer
-          this.net.sendAction({ type: 'parry_attempt', perfect });
+          // WHY: Окно идеального парирования проверяется авторитативно на сервере в _damagePlayer
           // WHY: Отдача щита, искры стали и звон блока дают тактильную обратную связь при отражении удара
           if (this.fpRig?.userData) this.fpRig.userData.blockRecoil = 1.0;
           this.audio.play3D('parry', this.net.localPos.x, this.net.localPos.y + 0.4, this.net.localPos.z);
@@ -1842,6 +1847,14 @@ class GameClient {
         for (const zm of this.zombieMeshes.values()) {
           if (Math.hypot(zm.position.x - ev.x, zm.position.z - ev.z) < 2.6) triggerMeleeSwing(zm);
         }
+      }
+    } else if (ev.kind === 'banner') {
+      this._showBanner(ev.text, ev.color || '#ffcf4d');
+    } else if (ev.kind === 'pickup') {
+      this.audio.play3D('parry', ev.x, ev.y + 0.3, ev.z);
+      this.particles.spark(ev.x, ev.y + 0.3, ev.z, { count: 12, color: 0xffd24d, speed: 4.0, life: 0.4 });
+      if (ev.playerId === this.net.selfId && ev.gold) {
+        this._showBanner(`🪙 +${ev.gold} ЗОЛОТА`, '#ffcf4d');
       }
     } else if (ev.kind === 'horde') {
       this._showBanner(ev.title);
@@ -2724,7 +2737,7 @@ class GameClient {
     this.rimLight.target.position.copy(target);
 
     // Проекция луны на экран для God-Rays шейдера
-    const moonWorld = this.camera.position.clone().addScaledVector(this.skybox.material.uniforms.uMoonDir.value, 90);
+    const moonWorld = this._tmpMoonWorld.copy(this.camera.position).addScaledVector(this.skybox.material.uniforms.uMoonDir.value, 90);
     moonWorld.project(this.camera);
     this.postPass.uniforms.uMoonScreen.value.set(moonWorld.x * 0.5 + 0.5, moonWorld.y * 0.5 + 0.5);
 

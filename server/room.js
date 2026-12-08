@@ -326,7 +326,8 @@ export class GameRoom {
       if (!pr.alive || !pr.body) continue;
       const pos = pr.body.translation();
       if (dist2D(p.x, p.z, pos.x, pos.z) <= range + 1.0) {
-        const res = this.physics.damageProp(pr.id, w.damage, { x: fwdX * 14, y: 3, z: fwdZ * 14 });
+        const propDmg = (pr.kind === 'barricade' && heavy) ? Math.round(w.damage * 1.8) : w.damage;
+        const res = this.physics.damageProp(pr.id, propDmg, { x: fwdX * 14, y: 3, z: fwdZ * 14 });
         if (res) {
           this.broadcastEvent({ kind: 'break', target: 'prop', ...res });
           if (pr.kind === 'barricade') this._onBarricadeDamaged(pr, res, p.id);
@@ -952,13 +953,32 @@ export class GameRoom {
       this._barricadeTriggered = true;
       this.broadcastEvent({ kind: 'banner', text: '⚠️ БАРРИКАДА У МОСТА! Взорвите бочкой или рубите — идёт орда!' });
       this.broadcastEvent({ kind: 'sound', sound: 'horn', x: res.x, y: res.y, z: res.z });
+      // WHY: Спавним Crescendo-орду строго на проходимых клетках forest_clearing и bridge_span (без стен и реки)
+      const g = this.map.grid;
+      const isWalkable = (wx, wz) => {
+        if (!g || !g.tiles) return true;
+        const c = Math.floor((wx - g.originX) / g.cellSize);
+        const r = Math.floor((wz - g.originZ) / g.cellSize);
+        return c >= 0 && c < g.cols && r >= 0 && r < g.rows && g.tiles[r * g.cols + c] !== 0;
+      };
+      const candidateRooms = (this.map.rooms || []).filter((rm) => rm.id === 'forest_clearing' || rm.id === 'bridge_span');
       const types = ['peasant', 'peasant', 'pitchfork', 'pitchfork', 'knight', 'archer', 'peasant'];
       for (let i = 0; i < types.length; i++) {
-        const ang = (i / types.length) * Math.PI * 2;
-        const rad = 7.5 + (i % 3) * 2.2;
-        const sx = res.x + Math.cos(ang) * rad;
-        const sz = res.z + Math.sin(ang) * rad;
-        this.spawnZombie(types[i], sx, 1.0, sz);
+        let sx = res.x, sz = res.z;
+        let placed = false;
+        for (let attempt = 0; attempt < 16; attempt++) {
+          const rm = candidateRooms.length ? candidateRooms[(i + attempt) % candidateRooms.length] : null;
+          const tx = rm
+            ? rm.bounds.x1 + 1.2 + Math.random() * Math.max(1, rm.bounds.w - 2.4)
+            : res.x + (Math.random() - 0.5) * 10;
+          const tz = rm
+            ? rm.bounds.z1 + 1.2 + Math.random() * Math.max(1, rm.bounds.h - 2.4)
+            : res.z + (Math.random() - 0.5) * 10;
+          if (isWalkable(tx, tz) && dist2D(tx, tz, res.x, res.z) >= 3.0) {
+            sx = tx; sz = tz; placed = true; break;
+          }
+        }
+        if (placed) this.spawnZombie(types[i], sx, 1.0, sz);
       }
     }
     if (res.broken) {
@@ -2183,7 +2203,7 @@ export class GameRoom {
           x: +pos.x.toFixed(2), y: +pos.y.toFixed(2), z: +pos.z.toFixed(2),
           qx: +rot.x.toFixed(2), qy: +rot.y.toFixed(2), qz: +rot.z.toFixed(2), qw: +rot.w.toFixed(2)
         };
-        if (pr.kind === 'barricade') { out.hp = Math.ceil(pr.hp); out.maxHp = pr.maxHp || 420; }
+        if (pr.kind === 'barricade') { out.hp = Math.ceil(pr.hp); out.maxHp = pr.maxHp || 280; }
         return out;
       }),
       projectiles: [...this.projectiles.values()].map((pr) => ({

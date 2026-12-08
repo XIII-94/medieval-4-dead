@@ -293,8 +293,8 @@ export function generateMapL4D(seed) {
     sx: 0.9,
     sy: 2.9,
     sz: bridgeRoom.bounds.h - 0.25,
-    hp: 420,
-    maxHp: 420,
+    hp: 280,
+    maxHp: 280,
     mass: 0,
     segment: 2
   });
